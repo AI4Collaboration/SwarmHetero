@@ -1,100 +1,145 @@
 # SwarmHetero: (How Much) Does Heterogeneity Matter in Swarm Scaling?
 
-A controlled empirical study (**2,072 verified runs / 24,864 OpenRouter LLM calls**, zero random seeds) comparing **(A) Progressive Weights-Based Heterogeneity** (`W0 → W1 → W2` across strictly 3 OSS model families: DeepSeek, Kimi, GLM) against **(B) a symmetric 6-rung Prompting-to-Harness Diversity Ladder** (`H0 Base → P1 Temperature → H1 Surface Persona → P2 Cognitive/Anti-Consensus Prompting → H2 Domain Skills → H3 Asymmetric Diagnostic Tools`), and testing how both interact with **(C) 6 Inter-Agent Collaboration Mechanisms** across **three mainstream peer-reviewed open-ended benchmarks (64 tasks total)**.
+> **TL;DR (64 tasks across 3 top-venue open-ended benchmarks, 2,072 verified runs, zero random seeds):**
+> 1. **Mixing distinct model weights beats every single prompting, sampling, skill, and tool-diversity strategy on the exact same budget.** Combining 3 open-weight families (`DeepSeek + Kimi + GLM`) with zero prompt engineering statistically significantly outperforms homogeneous swarms equipped with temperature sweeps (`p = 0.0012`), surface personas (`p = 9.0×10⁻⁵`), divergent cognitive prompts (`p = 0.0004`), domain skills (`p = 0.0092`), and even asymmetric diagnostic tools (`p = 0.022`).
+> 2. **Prompting diversity is capability-gated and hits a single-model diversity ceiling.** Strong models (`Kimi-K3.1-Pro`) gain substantially from cognitive and skill prompting (`+0.34 z`), whereas weaker backbones (`GLM-5.3`) cannot prompt their way into missing capabilities; decorative personas (`H1`) yield exact zero on average (`p = 0.87`) and hurt OOD generalization even on the strongest model.
+> 3. **Naive inter-agent discussion hurts universally (3/3 benchmarks, `p = 0.010`).** Under a fixed 12-call budget, verifier-gated code sharing across heterogeneous models is the most reliable universal collaboration mode (`#1` overall, `0/56` sealed crashes), while structured 1-round critique (`9 code + 3 talk`) shines specifically when grounded in asymmetric diagnostic tools on diagnostic-rich engineering tasks (AlgoTune `#1` OOD `7.91x`, LLM-SR `+134%` OOD).
 
 ---
 
-## Benchmarks & Protocol (Strictly Matched 12 LLM Calls / Task, Zero Random Seeds)
+## Quick Orientation: How the Study Is Structured
 
-| # | Benchmark | Venue & Citation | Paradigm & Verifier | Tasks | Sealed Eval & OOD | Runs |
+Every experiment runs a **3-agent swarm for 4 rounds = strictly 12 LLM calls per task** (all discussion turns count toward the 12 calls) using **3 open-weight OSS model families** via OpenRouter: **DeepSeek-V4.1-Flash**, **Kimi-K3.1-Pro**, and **GLM-5.3**.
+
+To ensure fair comparisons where stronger models never skew averages, every rung on Axis A and Axis B is **roster-balanced (`1/3 DeepSeek + 1/3 Kimi + 1/3 GLM`)** at an identical **~$11–$12 total cost** across all 64 tasks:
+
+- **Axis A — Model Weight Heterogeneity:** Homogeneous 1-family (`W0`) → 2-family mix (`W1`) → 3-family mix (`W2`), all using the plain baseline prompt (`H0`).
+- **Axis B — 6-Rung Prompting-to-Harness Diversity Ladder** (on homogeneous models):
+  `Baseline (H0)` → `Temperature Spread (0.1/0.5/0.9)` → `Surface Personas` → `Cognitive / Anti-Consensus Prompts` → `Domain Functional Skills` → `Asymmetric Diagnostic Tools (H3)`.
+- **Axis C — 6 Collaboration Topologies** (strictly 12 calls):
+  `Isolated (12/0)` · `Island Crossover (12/0)` · `Shared-Pool Relay (12/0)` · `1-Round Critique (9/3)` · `2-Round Debate (6/6)` · `Sequential Role Pipeline (12 sequential)`.
+
+*(New to the condition IDs or metrics? Read [`docs/GUIDE.md`](docs/GUIDE.md) for a 2-minute plain-English decoder.)*
+
+---
+
+## Three Mainstream Open-Ended Benchmarks (64 Tasks Total)
+
+| # | Benchmark | Venue | Task & Verifier | Tasks | Sealed Test & OOD Evaluation | Total Runs |
 |---|---|---|---|:---:|---|---:|
-| **1** | **[AlgoTune](https://github.com/oripress/AlgoTune)** | Press et al., **NeurIPS 2025 D&B** ([arXiv:2507.15887](https://arxiv.org/abs/2507.15887)) | Exact scientific/CS speedup (Python/NumPy/SciPy/Numba + `-O3` Cython, pinned single CPU core) | **30** (11 domains) | Dev (6) → Sealed Test (12) → **Sealed OOD Larger-Scale (6)** | **1,120** |
-| **2** | **[SRBench](https://github.com/cavalab/srbench) + [LLM-SR](https://github.com/deep-symbolic-mathematics/LLM-SR)** | La Cava et al., **NeurIPS 2021 D&B** ([arXiv:2107.14351](https://arxiv.org/abs/2107.14351), via [PMLB](https://github.com/EpistasisLab/pmlb)); Shojaee et al., **ICLR 2025 Oral** ([arXiv:2404.18400](https://arxiv.org/abs/2404.18400)) | Open-ended scientific equation discovery (NumPy + SciPy BFGS: 4 LLM-SR + 8 Strogatz ODE + 6 Feynman + 6 Real-World) | **24** (4 strata) | Train → Sealed ID Test → **Official Extrapolation OOD** | **672** |
-| **3** | **[ALE-Bench LITE](https://github.com/SakanaAI/ALE-Bench)** | Imajuku et al. (Sakana AI & AtCoder), **NeurIPS 2025 D&B** ([arXiv:2506.09050](https://arxiv.org/abs/2506.09050), [HF Dataset](https://huggingface.co/datasets/SakanaAI/ALE-Bench)) | NP-hard heuristic algorithm engineering (C++20 `g++ -O2` + native official Rust `gen`/`tester`/`vis` judges) | **10** (official LITE) | `public_lite` (5) → **All 2,200 Sealed `private_lite` Cases** (Official Human Elo) | **280** |
+| **1** | **[AlgoTune](https://github.com/oripress/AlgoTune)** | **NeurIPS 2025 D&B** ([arXiv:2507.15887](https://arxiv.org/abs/2507.15887)) | Exact scientific/CS speedup (Python/NumPy/SciPy/Numba + `-O3` Cython, pinned single CPU core) | **30** (11 domains) | Dev (6) → Sealed Test (12) → **Larger-Scale OOD (6)** | **1,120** |
+| **2** | **[SRBench](https://github.com/cavalab/srbench) + [LLM-SR](https://github.com/deep-symbolic-mathematics/LLM-SR)** | **NeurIPS 2021 D&B** ([arXiv:2107.14351](https://arxiv.org/abs/2107.14351), [PMLB](https://github.com/EpistasisLab/pmlb)) + **ICLR 2025 Oral** ([arXiv:2404.18400](https://arxiv.org/abs/2404.18400)) | Scientific equation discovery via NumPy + SciPy BFGS (4 LLM-SR, 8 Strogatz ODEs, 6 Feynman, 6 Real-World) | **24** (4 strata) | Train → Sealed ID Test → **Extrapolation OOD** | **672** |
+| **3** | **[ALE-Bench LITE](https://github.com/SakanaAI/ALE-Bench)** | **NeurIPS 2025 D&B** ([arXiv:2506.09050](https://arxiv.org/abs/2506.09050), [HF Dataset](https://huggingface.co/datasets/SakanaAI/ALE-Bench)) | NP-hard combinatorial heuristics (C++20 `g++ -O2` + native official AtCoder Rust judges) | **10** (official LITE) | `public_lite` (5) → **2,200 Sealed `private_lite` Seeds** (Official Human Elo) | **280** |
 
-**Models (OpenRouter, strictly 3 OSS families):** `deepseek/deepseek-v4.1-flash-1017` (`D`), `moonshotai/kimi-k3.1-pro` (`K`), `z-ai/glm-5.3` (`G`). Realized structural diversity is measured via label-free Effective Channel Count \(K^* = 2^{H(\rho)}\) (Yang et al., 2026, [arXiv:2602.03794](https://arxiv.org/abs/2602.03794)), decomposed into valid (\(K^*_{\text{AST, valid}}\)) vs. invalid (\(K^*_{\text{AST, invalid}}\)) code trajectories.
-
----
-
-## Executive Summary: Six Core Findings
-
-### 1. Pure 3-Family Weights Diversity (`W2 + H0`) Significantly Beats Every Single Prompting & Harness Rung (`B1–B5`) on the Exact Same `1/3 D + 1/3 K + 1/3 G` Budget
-
-![Axis B Prompting-to-Harness Ladder vs. Axis A Weights Diversity across 64 Tasks](figures/fig_cross3_axisB_prompting_ladder.png)
-
-Comparing pure 3-family weights diversity (`A2: W2_DKG_H0_island`, zero prompt engineering, `$12.09` across 64 tasks) directly against every roster-balanced homogeneous Axis B rung (`1/3 D + 1/3 K + 1/3 G`, `$10.97–$12.20`):
-
-| Head-to-Head Comparison (Exact `1/3 D + 1/3 K + 1/3 G`, N = 64 Tasks) | AlgoTune (30T) | SRBench (24T) | ALE-Bench (10T) | **Pooled Primary Δz [95% CI] (Wilcoxon p)** | **Pooled OOD Δz (p)** |
-|---|---:|---:|---:|---:|---:|
-| **`W2 Weights` vs. `B0: H0 Baseline`** | +0.34 (p=0.047) | +0.44 (p=0.001) | +0.77 (p=0.020) | **+0.444 [+0.25, +0.64] (p = 7.5×10⁻⁵)** | **+0.287 (p = 0.021)** |
-| **`W2 Weights` vs. `B1: P1_temp` (`0.1/0.5/0.9`)** | +0.12 (p=0.262) | +0.33 (p=0.008) | +0.74 (p=0.014) | **+0.297 [+0.11, +0.48] (p = 0.0012)** | **+0.218 (p = 0.021)** |
-| **`W2 Weights` vs. `B2: H1_persona` (Surface Persona)** | +0.34 (p=0.036) | +0.41 (p=0.008) | +0.78 (p=0.014) | **+0.433 [+0.20, +0.64] (p = 9.0×10⁻⁵)** | **+0.355 (p = 0.0029)** |
-| **`W2 Weights` vs. `B3: P2_cognitive` (Cognitive Prompt)** | +0.17 (p=0.339) | +0.60 (p=0.0003) | +0.60 (p=0.037) | **+0.398 [+0.19, +0.60] (p = 0.00038)** | **+0.284 (p = 0.0094)** |
-| **`W2 Weights` vs. `B4: H2_skills` (Domain Skills)** | +0.02 (p=0.808) | +0.37 (p=0.034) | +0.81 (p=0.010) | **+0.275 [+0.06, +0.49] (p = 0.0092)** | **+0.246 (p = 0.036)** |
-| **`W2 Weights` vs. `B5: H3_harness` (Asymmetric Tools)** | +0.09 (p=0.598) | +0.23 (p=0.181) | +0.72 (p=0.004) | **+0.242 [+0.03, +0.45] (p = 0.022)** | +0.082 (p = 0.334) |
-
-- Weight entropy correlates significantly positively with performance on **3/3 benchmarks**: AlgoTune (\(\rho = +0.187, p = 3.8\times 10^{-5}\)), SRBench+LLM-SR (\(\rho = +0.153, p = 0.0026\)), and ALE-Bench LITE (\(\rho = +0.274, p = 0.00046\)).
-- On **ALE-Bench LITE**, `W2_DKG_H0_island` reaches **1603 Elo (+306 Elo vs. `W0`, 9W/1L, \(p=0.0195\))**, outperforming homogeneous flagship Kimi on Human Percentile (`69.1% vs. 68.9%`) and Normalized Top-1 (`0.631 vs. 0.626`) at **2.4× lower USD cost (`$3.77 vs. $9.09`)**.
-
-### 2. The 6-Rung Prompting-to-Harness Hierarchy, Realized `K*` Ceiling & Capability-Gated Prompting Law
-
-![Realized K* Structural Diversity Ceiling and Per-Backbone Capability-Gated Prompting Response](figures/fig_cross4_realized_kstar_and_models.png)
-
-- **Empirical Axis B ordering (64 tasks, roster-balanced):** `H1_persona` (`-0.145`, exact zero vs. `H0` `-0.156`, \(p = 0.874\), hurts OOD `-0.146`) < `P2_cognitive` (`-0.110`, \(p = 0.532\)) < `P1_temp` (`-0.008`, \(p = 0.085\)) < `H2_skills` (`+0.014`, **significant Primary gain vs. `H0`, \(p = 0.0356\)**) < `H3_harness` (`+0.047`, **only homogeneous rung achieving significant OOD gain vs. `H0`: \(\Delta z = +0.205, p = 0.0393\)**).
-- **Structural Diversity Ceiling:** Prompting a single model saturates realized valid structural channels (`AlgoTune K*_valid`: `2.05 → 2.28`; `SRBench`: `1.55 → 1.62`), whereas combining distinct pretraining/RL weights (`W2`) breaks past that ceiling (`2.46–2.58` / `1.82`).
-- **Capability-Gated Prompting Law:** Prompting diversity strongly amplifies the strongest backbone while failing on weaker backbones (64-task Primary / OOD z-score):
-
-| Backbone | `B0 H0_base` | `B1 P1_temp` | `B2 H1_persona` | `B3 P2_cognitive` | `B4 H2_skills` | `B5 H3_harness` |
-|---|---:|---:|---:|---:|---:|---:|
-| **Kimi-K3.1-Pro** | +0.20 / +0.30 | +0.37 / +0.37 | +0.13 / +0.03 | **+0.46 / +0.47** | **+0.54 / +0.44** | +0.34 / +0.45 |
-| **DeepSeek-V4.1-Flash** | -0.11 / -0.19 | +0.09 / +0.04 | -0.03 / +0.06 | -0.14 / -0.16 | -0.08 / -0.10 | **+0.18 / +0.19** |
-| **GLM-5.3** | -0.56 / -0.34 | -0.49 / -0.44 | -0.54 / -0.52 | -0.65 / -0.54 | -0.42 / -0.45 | **-0.37 / -0.26** |
-
-### 3. Naive Inter-Agent Discussion Without Asymmetric Tools (`H0_discuss`) Hurts Universally (3/3 Benchmarks)
-
-- Replacing 25% of code calls with ungrounded discussion (`W2_DKG_H0_discuss` vs. `W2_DKG_H0_isolated`) degrades **all three benchmarks** (`AlgoTune p = 0.0141`, `SRBench -0.20 OOD`, `ALE-Bench -75 Elo`): **Pooled Primary \(\Delta z = -0.316\) (\(p = 0.0104\))**, **Pooled OOD \(\Delta z = -0.249\) (\(p = 0.0361\))**.
-
-### 4. Collaboration Domain-Boundary Law: Code-Level Coupling vs. Diagnostic-Grounded Discussion
-
-![Cross-Benchmark 3x3 Replication Grid across AlgoTune, SRBench+LLM-SR, and ALE-Bench LITE](figures/fig_cross1_replication_grid.png)
-
-- **Universal #1 Collaboration Design:** Verifier-gated heterogeneous code coupling (**`W2_DKG_H3_shared`: #1 Pooled Primary z `+0.305`**, significantly beating homogeneous `B5_H3` at \(p = 0.0111\); **`W2_DKG_H0_island`: #2 `+0.289`**; both `0/56` sealed crashes) preserves all 12/12 executable code draws while exchanging verified artifacts across diverse weights.
-- **Asymmetric-Tool Grounded Discussion (`W2_DKG_H3_discuss`, 9 code / 3 talk):** Significantly beats 50%-talk debate (`H3_debate2`, **Pooled Primary \(\Delta z = +0.261, p = 0.0324\)**) and **dominates OOD generalization in diagnostic-rich continuous engineering**: AlgoTune (**+68% Test HM `5.01x → 8.39x`, #1 OOD HM `7.91x`, #1 OOD GM `54.99x`, 97% ≥2x, 0/29 crashes**), LLM-SR ICLR'25 (**+56% ID, +134% OOD `0.64 → 1.50`**), and SRBench Real-World (**#1 ID \(R^2 = 0.570\)**). Conversely, on noiseless exact-law discovery (`Strogatz`/`Feynman`) and short-contest C++ (`ALE-Bench`), preserving 12/12 code shots dominates.
-- **Role-Model Pipeline Alignment (AlgoTune 45-condition deep-dive):** Matching OSS model priors to sequential stages (`Architect[D] → Kernel[K] → Auditor[G]`: `7.84x` HM / `51.14x` GM) beats swapped assignment (`K → G → D`: `4.66x` / `30.81x`) by **+68%**.
-
-### 5. Mechanistic Diversity Law & Generalization Guardrails
-
-![Pooled 64-Task Meta-Analysis Forest Plot](figures/fig_cross2_meta_forest.png)
-
-- **Invalid structural diversity \(K^*_{\text{AST, invalid}}\)** correlates negatively with OOD/Sealed generalization on **3/3 benchmarks** (`-0.041`, `-0.029`, `-0.035`); naive total \(K^*_{\text{all}}\) has zero positive signal.
-- **Valid structural diversity \(K^*_{\text{AST, valid}}\)** positively drives open-ended optimization (`AlgoTune +0.195, p = 1.7×10⁻⁵`; `ALE-Bench +0.103`) while collapsing on exact-law symbolic discovery (`SRBench -0.111`) because exact-law runs converge onto the unique ground-truth AST (`1.55` vs. `1.77`).
-- **Over-Optimization Defenses:** (i) Cross-model critique eliminates dev→test and dev→OOD crashes on AlgoTune (`0/83`); (ii) Multi-size dev boundary gating eliminates GLM `H3` crashes (`2/10 → 0/10`) and doubles Sealed Test HM (`3.13x → 6.50x`).
+Realized structural diversity is measured via label-free Effective Channel Count \(K^* = 2^{H(\rho)}\) (Yang et al., 2026, [arXiv:2602.03794](https://arxiv.org/abs/2602.03794)), decomposed into valid (\(K^*_{\text{AST, valid}}\)) vs. invalid (\(K^*_{\text{AST, invalid}}\)) code trajectories.
 
 ---
 
-## Roster-Balanced 2D Master Summary (N = 64 Tasks, Standardized z-Score)
+## Main Results
 
-| Axis / Rung | Mechanism | Pooled Primary z | Pooled OOD z | AlgoTune (Test / OOD) | SRBench (ID / OOD) | ALE-Bench (Elo) | `K*_valid` (Algo/SR/ALE) | Avg 64T USD |
+### 1. Head-to-Head: Weights Heterogeneity vs. Every Prompting & Tool Rung (N = 64 Tasks)
+
+![Axis B Prompting-to-Harness Ladder vs. Axis A Weights Diversity](figures/fig_cross3_axisB_prompting_ladder.png)
+
+Every row below uses the **exact same `1/3 DeepSeek + 1/3 Kimi + 1/3 GLM` budget (~$11–$12 / 64 tasks)** and reports within-task standardized z-scores across all 64 tasks:
+
+| Strategy (Roster-Balanced `1/3 D + 1/3 K + 1/3 G`) | Code ID | Primary z (64T) | OOD z (64T) | AlgoTune (Test / OOD) | SRBench (ID / OOD) | ALE-Bench (Elo) | Valid Channels `K*` (Algo / SR / ALE) | 64T Cost |
 |---|---|---:|---:|---|---|---:|---|---:|
-| `B0: H0_base` | Homogeneous baseline (`T=0.4`) | -0.156 | -0.078 | -0.21 / -0.21 | -0.11 / +0.09 | -0.10 | 2.05 / 1.55 / 5.30 | $11.44 |
-| `B1: P1_temp` | Sampling diversity (`T=0.1/0.5/0.9`) | -0.008 | -0.008 | +0.01 / +0.03 | -0.00 / -0.02 | -0.07 | 2.15 / 1.57 / 5.56 | $11.59 |
-| `B2: H1_persona` | Surface persona prompting | -0.145 | -0.146 | -0.21 / -0.24 | -0.08 / -0.04 | -0.11 | 2.21 / 1.57 / 6.13 | $10.97 |
-| `B3: P2_cognitive` | Divergent cognitive-strategy prompting | -0.110 | -0.075 | -0.04 / -0.03 | -0.28 / -0.19 | +0.07 | 2.20 / 1.59 / 5.90 | $12.20 |
-| `B4: H2_skills` | Domain-specialized functional skills | +0.014 | -0.036 | +0.11 / +0.03 | -0.04 / -0.07 | -0.14 | 2.28 / 1.56 / 5.57 | $12.10 |
-| `B5: H3_harness` | Skills + asymmetric diagnostic tools | +0.047 | +0.128 | +0.04 / **+0.21** | +0.10 / +0.09 | -0.05 | 2.20 / 1.62 / 5.70 | $11.55 |
-| `A1: W1_2fam` | 2-family weights (`DDK/KKG/GGD`, `H0`) | +0.045 | +0.037 | +0.12 / +0.08 | +0.05 / +0.08 | -0.19 | 2.29 / 1.68 / 5.16 | $11.54 |
-| **`A2: W2_3fam_island`** | **3-family weights (`DKG`, `H0` island)** | **+0.289** | **+0.210** | +0.13 / -0.00 | **+0.33 / +0.28** | **+0.67** | **2.46 / 1.82 / 6.06** | $12.09 |
-| `A2: W2_3fam_isolated` | 3-family weights (`DKG`, `H0` isolated) | +0.187 | +0.171 | +0.25 / +0.12 | +0.04 / +0.16 | +0.35 | **2.58 / 1.82** / 4.87 | $12.08 |
-| **`C1: 2D W2+H3 Shared`** | **Full 2D (`DKG` + `H3` shared relay)** | **+0.305** | +0.138 | **+0.27** / +0.15 | **+0.38** / +0.09 | +0.21 | 2.31 / 1.68 / 4.85 | $11.84 |
-| `C2: 2D W2+H3 Critique` | Full 2D (`DKG` + `H3` 1-rd critique) | +0.105 | +0.038 | +0.08 / +0.15 | +0.17 / -0.10 | +0.04 | 2.24 / 1.64 / 3.79 | **$9.79** |
+| Homogeneous Baseline (`T=0.4`) | `B0_H0_base` | -0.156 | -0.078 | -0.21 / -0.21 | -0.11 / +0.09 | -0.10 | 2.05 / 1.55 / 5.30 | $11.44 |
+| Surface Personas (stylistic roles) | `B2_H1_persona` | -0.145 | -0.146 | -0.21 / -0.24 | -0.08 / -0.04 | -0.11 | 2.21 / 1.57 / 6.13 | $10.97 |
+| Divergent Cognitive Prompts (domain-general) | `B3_P2_cognitive` | -0.110 | -0.075 | -0.04 / -0.03 | -0.28 / -0.19 | +0.07 | 2.20 / 1.59 / 5.90 | $12.20 |
+| Temperature Spread (`0.1 / 0.5 / 0.9`) | `B1_P1_temp` | -0.008 | -0.008 | +0.01 / +0.03 | -0.00 / -0.02 | -0.07 | 2.15 / 1.57 / 5.56 | $11.59 |
+| Domain Functional Skills | `B4_H2_skills` | +0.014 | -0.036 | +0.11 / +0.03 | -0.04 / -0.07 | -0.14 | 2.28 / 1.56 / 5.57 | $12.10 |
+| Skills + Asymmetric Diagnostic Tools | `B5_H3_harness` | +0.047 | +0.128 | +0.04 / **+0.21** | +0.10 / +0.09 | -0.05 | 2.20 / 1.62 / 5.70 | $11.55 |
+| 2-Family Weights Mix (`H0` baseline prompt) | `A1_W1_2fam_H0` | +0.045 | +0.037 | +0.12 / +0.08 | +0.05 / +0.08 | -0.19 | 2.29 / 1.68 / 5.16 | $11.54 |
+| **3-Family Weights Mix (`H0`, Island)** | `A2_W2_3fam_H0_island` | **+0.289** | **+0.210** | +0.13 / -0.00 | **+0.33 / +0.28** | **+0.67** | **2.46 / 1.82 / 6.06** | $12.09 |
+| **2D Combined: 3-Family + Tools (Shared Code)** | `C1_2D_W2_H3_shared` | **+0.305** | +0.138 | **+0.27** / +0.15 | **+0.38** / +0.09 | +0.21 | 2.31 / 1.68 / 4.85 | $11.84 |
+| 2D Combined: 3-Family + Tools (1-Rd Critique) | `C2_2D_W2_H3_discuss` | +0.105 | +0.038 | +0.08 / +0.15 | +0.17 / -0.10 | +0.04 | 2.24 / 1.64 / 3.79 | **$9.79** |
+
+**Paired Significance Summary (`N = 64` tasks, Wilcoxon signed-rank):**
+- **3-Family Weights (`A2`) vs. Homogeneous Baseline (`B0`):** Primary `Δz = +0.444` (`p = 7.5×10⁻⁵`), OOD `Δz = +0.287` (`p = 0.021`) — **individually significant on all 3 benchmarks** (AlgoTune `p = 0.047`, SRBench `p = 0.001`, ALE-Bench `+306 Elo`, `p = 0.020`).
+- **3-Family Weights (`A2`) vs. Every Axis B Rung:** Beats Temperature (`p = 0.0012`), Personas (`p = 9.0×10⁻⁵`), Cognitive Prompting (`p = 0.00038`), Domain Skills (`p = 0.0092`), and Full Tool Harness (`p = 0.022`).
+- **Within Homogeneous Swarms (Axis B alone):** Personas give zero gain (`+0.011 z, p = 0.874`); Domain Skills significantly lift Primary (`+0.169 z, p = 0.036`); **only Asymmetric Diagnostic Tools (`H3`) significantly boost homogeneous OOD generalization (`+0.205 z, p = 0.039`)**.
 
 ---
 
-## Included Artifacts
+### 2. Why Weights Beat Prompting: Structural `K*` Ceiling & Capability-Gated Prompting
 
-- **2D Axis A vs. Axis B Meta-Analysis:** [`results/axisA_vs_axisB_report.md`](results/axisA_vs_axisB_report.md), [`results/axisA_vs_axisB_meta.json`](results/axisA_vs_axisB_meta.json), [`results/table_axisA_vs_axisB_rungs.csv`](results/table_axisA_vs_axisB_rungs.csv)
-- **3-Benchmark Core Meta-Analysis:** [`results/cross_benchmark_report.md`](results/cross_benchmark_report.md), [`results/cross_benchmark_meta.json`](results/cross_benchmark_meta.json), [`results/table_cross_benchmark_conditions.csv`](results/table_cross_benchmark_conditions.csv)
-- **Per-Benchmark Reports & Tables:**
-  - AlgoTune (30T + 45-condition deep-dive): [`results/paper_results_summary.md`](results/paper_results_summary.md), [`results/table1_scale30_summary.csv`](results/table1_scale30_summary.csv), [`results/mechanism_report.md`](results/mechanism_report.md), [`figures/fig_paper1_30tasks_main.png`](figures/fig_paper1_30tasks_main.png), [`figures/fig_paper2_pareto_30tasks.png`](figures/fig_paper2_pareto_30tasks.png)
-  - SRBench + LLM-SR (24T): [`results/srbench_report.md`](results/srbench_report.md), [`results/summary_srbench.csv`](results/summary_srbench.csv)
-  - ALE-Bench LITE (10T): [`results/alebench_report.md`](results/alebench_report.md), [`results/summary_alebench_lite10.csv`](results/summary_alebench_lite10.csv)
+![Realized K* Diversity Ceiling and Per-Backbone Response](figures/fig_cross4_realized_kstar_and_models.png)
+
+1. **Single-Model Diversity Ceiling:** Varying temperature, personas, prompts, skills, or tools on one model caps valid structural channels at `K* ≤ 2.28` (AlgoTune) and `1.62` (SRBench), whereas mixing distinct model weights jumps directly to `2.46–2.58` and `1.82`. Weight entropy correlates positively on **3/3 benchmarks** (`AlgoTune +0.187`, `SRBench +0.153`, `ALE-Bench +0.274`, all `p ≤ 0.0026`).
+2. **Capability-Gated Prompting:** Prompting diversity strongly lifts the flagship model (`Kimi-K3.1-Pro`) while failing on weaker backbones (64-task Primary / OOD z):
+
+| Model Backbone (64T Cost) | Baseline (`H0`) | Temp (`P1`) | Persona (`H1`) | Cognitive (`P2`) | Domain Skills (`H2`) | Asymmetric Tools (`H3`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Kimi-K3.1-Pro** (`$27.8`) | +0.20 / +0.30 | +0.37 / +0.37 | +0.13 / +0.03 | **+0.46 / +0.47** | **+0.54 / +0.44** | +0.34 / +0.45 |
+| **DeepSeek-V4.1-Flash** (`$2.1`) | -0.11 / -0.19 | +0.09 / +0.04 | -0.03 / +0.06 | -0.14 / -0.16 | -0.08 / -0.10 | **+0.18 / +0.19** |
+| **GLM-5.3** (`$4.4`) | -0.56 / -0.34 | -0.49 / -0.44 | -0.54 / -0.52 | -0.65 / -0.54 | -0.42 / -0.45 | **-0.37 / -0.26** |
+
+---
+
+### 3. How Agents Should Collaborate & Generalization Guardrails
+
+![Cross-Benchmark 3x3 Replication Grid](figures/fig_cross1_replication_grid.png)
+
+- **Naive Discussion (`H0_discuss`) Hurts Universally:** Replacing 3 of 12 code shots with ungrounded chat degrades **3/3 benchmarks** (Pooled Primary `Δz = -0.316, p = 0.0104`; OOD `Δz = -0.249, p = 0.0361`).
+- **Verifier-Gated Heterogeneous Code Sharing (`W2_DKG_H3_shared` / `W2_DKG_H0_island`) Wins Universally:** Preserves all 12/12 executable code shots while cross-pollinating verified solutions across weights (`#1` and `#2` overall Primary z, `0/56` sealed crashes, <45% of pure Kimi's cost).
+- **When Discussion Wins (Domain Boundary Law):** Adding asymmetric diagnostic tools (`H3`) beats 50%-talk debate (`p = 0.0324`) and turns 1-round critique (`9 code / 3 talk`) into the OOD champion on **diagnostic-rich continuous engineering** — **AlgoTune** (`+68% Test HM 5.01x → 8.39x`, `#1` OOD `7.91x`, `97% ≥ 2x`, `0/29` crashes), **LLM-SR ICLR'25** (`+134% OOD 0.64 → 1.50`), and **SRBench Real-World** (`#1` ID `R² = 0.570`). On noiseless exact-law discovery (`Strogatz`/`Feynman`) and short-contest C++ (`ALE-Bench`), 12-code coupling dominates.
+- **Role-Model Pipeline Alignment & Over-Optimization Safety:** On AlgoTune's 45-condition deep-dive, aligning OSS models to sequential stages (`DeepSeek Architect → Kimi Compiler → GLM Auditor`: `7.84x` HM) beats swapped assignment (`4.66x`) by **+68%**. Invalid structural diversity `K*_invalid` is negative on **3/3 benchmarks**, and adding a multi-size dev boundary gate cuts GLM `H3` dev→test crashes from `2/10 → 0/10` (`3.13x → 6.50x` Test HM).
+
+---
+
+## Repository Structure
+
+```text
+SwarmHetero/
+├── README.md                     # Start here: TL;DR, headline findings & reproduction
+├── docs/GUIDE.md                 # Plain-English decoder for condition IDs, metrics & axes
+├── figures/                      # All 6 publication PNGs (see figures/README.md)
+├── results/                      # Cleanly organized tables, reports & JSON stats
+│   ├── README.md                 # Index of every report and table
+│   ├── cross_benchmark/          # Unified 64-task 2D Axis A vs. Axis B meta-analysis
+│   ├── algotune/                 # AlgoTune (30T + 45-cond mechanism + boundary gate)
+│   ├── srbench_llmsr/            # SRBench + LLM-SR (24T core + Axis B prompting)
+│   └── alebench_lite/            # Official ALE-Bench LITE (10T core + Axis B prompting)
+├── src/swarm_diversity/          # Full runnable codebase (AlgoTune, srbench/, alebench/, meta-analysis)
+├── scripts/                      # CLI runners (run_pilot.py, run_srbench.py, run_alebench.py)
+├── tests/                        # Unit tests covering all 3 benchmark adapters & metrics
+├── algotune_tasks/               # 30 vendored official AlgoTune tasks (with ALGOTUNE_LICENSE)
+└── pyproject.toml                # Package metadata & full 3-benchmark dependencies
+```
+
+| If you want to... | Open this file / directory |
+|---|---|
+| Understand all condition IDs, metrics, and experiment design | [`docs/GUIDE.md`](docs/GUIDE.md) |
+| Read the complete 2D Weights vs. 6-Rung Prompting meta-analysis | [`results/cross_benchmark/axisA_vs_axisB_report.md`](results/cross_benchmark/axisA_vs_axisB_report.md) |
+| Read the 16-condition core cross-benchmark meta-analysis | [`results/cross_benchmark/cross_benchmark_report.md`](results/cross_benchmark/cross_benchmark_report.md) |
+| Browse all figures with captions | [`figures/README.md`](figures/README.md) |
+| Browse per-benchmark reports and CSV tables | [`results/README.md`](results/README.md) |
+
+---
+
+## Quick Reproduction
+
+```bash
+# 1. Install environment
+uv venv .venv && uv pip install --python .venv/bin/python -e .
+
+# 2. Verify all unit tests (evaluators, Cython, Rust standings math, 6 topologies, K* metrics)
+PYTHONPATH=src .venv/bin/python tests/test_evaluator_and_metrics.py
+PYTHONPATH=src .venv/bin/python tests/test_multibench.py
+
+# 3. Re-run live LLM experiments via OpenRouter
+export OPENROUTER_API_KEY="your-key-here"
+PYTHONPATH=src .venv/bin/python scripts/run_pilot.py --run-name algotune_repro --suite scale30 --task-suite all30
+PYTHONPATH=src .venv/bin/python scripts/run_srbench.py --out-dir results/srbench_repro
+PYTHONPATH=src .venv/bin/python scripts/run_alebench.py --out-dir results/alebench_repro --lite-only
+```
+
+## References
+
+- Press et al. (2025). *AlgoTune: Can Language Models Speed Up General-Purpose Numerical Programs?* NeurIPS 2025 Datasets & Benchmarks. [arXiv:2507.15887](https://arxiv.org/abs/2507.15887)
+- La Cava et al. (2021). *Contemporary Symbolic Regression Methods and their Relative Performance (SRBench).* NeurIPS 2021 Datasets & Benchmarks. [arXiv:2107.14351](https://arxiv.org/abs/2107.14351)
+- Shojaee et al. (2025). *LLM-SR: Scientific Equation Discovery via Programming with Large Language Models.* ICLR 2025 Oral. [arXiv:2404.18400](https://arxiv.org/abs/2404.18400)
+- Imajuku et al. (2025). *ALE-Bench: A Benchmark for Long-Horizon Objective-Driven Algorithm Engineering.* NeurIPS 2025 Datasets & Benchmarks. [arXiv:2506.09050](https://arxiv.org/abs/2506.09050)
+- Yang et al. (2026). *Understanding Agent Scaling in LLM-Based Multi-Agent Systems via Diversity.* [arXiv:2602.03794](https://arxiv.org/abs/2602.03794)

@@ -1,66 +1,77 @@
-# Reader's Guide: Experimental Design, Naming Conventions & Metrics
+# SwarmHetero V2 Plain-English Guide
 
-This guide explains every shorthand label, condition ID, metric, and folder used across the **SwarmHetero** codebase and result tables so you can read any CSV, JSON, or report without guesswork.
-
----
-
-## 1. Core Experimental Setup (Constant Across Every Run)
-
-Every single experiment in this repository follows the same controlled protocol:
-- **Swarm size & budget:** **3 agents × 4 rounds = 12 total LLM calls per task**. When agents spend a round talking (critique or debate), those talk turns come *out of* the same 12-call budget (so compute is strictly matched).
-- **Models (3 open-weight families via OpenRouter):**
-  - `D` = `deepseek/deepseek-v4.1-flash-1017` (DeepSeek-V4.1-Flash)
-  - `K` = `moonshotai/kimi-k3.1-pro` (Kimi-K3.1-Pro)
-  - `G` = `z-ai/glm-5.3` (GLM-5.3)
-- **Zero random-seed repetition:** Statistical power comes from **64 distinct tasks across 3 mainstream benchmarks** (30 AlgoTune + 24 SRBench/LLM-SR + 10 ALE-Bench LITE) paired with within-task Wilcoxon signed-rank tests and 5,000-resample paired bootstrap 95% confidence intervals.
-- **Exact roster balance (`1/3 D + 1/3 K + 1/3 G`):** Whenever we compare a multi-model swarm (`W1` or `W2`) against single-model swarms (`W0`) or against any prompting rung (`B0`–`B5`), every compared group uses the **exact same 1/3 DeepSeek + 1/3 Kimi + 1/3 GLM compute mixture** (and roughly the same ~$11–$12 total USD spend across all 64 tasks). That way, heterogeneity gains can never be confounded by simply using a stronger backbone more often.
+A 2-minute decoder for the experimental design, condition IDs, metrics, and benchmarks in **SwarmHetero V2** (pure unstructured self-organizing swarming across progressive model-weight heterogeneity).
 
 ---
 
-## 2. How to Read Condition IDs
+## 1. Core Experimental Principle
 
-Condition IDs follow the pattern `<Weights>_<Roster>_<PromptOrHarness>_<Topology>`.
+Unlike predefined-organization multi-agent systems (assigned roles, fixed hierarchies, or scripted debate workflows), **SwarmHetero V2 tests pure self-organizing swarming**:
 
-### Axis A — Model Weight Heterogeneity (`W0 → W1 → W2`)
-| Code | Meaning | Rosters Included | Weight Entropy |
-|---|---|---|---:|
-| `W0` | **Homogeneous** (1 model family) | `D` (`D+D+D`), `K` (`K+K+K`), `G` (`G+G+G`) | 0.00 bits |
-| `W1` | **2-Family Mix** (2 model families) | `DDK`, `KKG`, `GGD` (averaged for exact `1/3 D + 1/3 K + 1/3 G` balance) | 0.92 bits |
-| `W2` | **3-Family Mix** (all 3 model families) | `DKG` (`DeepSeek + Kimi + GLM`) | 1.58 bits |
+- Every agent receives the **exact same neutral system prompt** and enters an **anonymized shared blackboard room** (`Agent 0 .. Agent N-1`).
+- **Model identities are hidden** from all agents.
+- **Zero roles, zero workflow templates, zero action-taxonomy nudges.** Agents freely decide whether to explore a new algorithm, fork or hybridize a peer's verified code, critique flaws, or coordinate via natural-language room notes.
+- **Uniform high reasoning effort:** All 4 open-weight model families run at identical `reasoning={"effort": "high"}`, `temperature=0.4`, and native maximum completion tokens (`128,000` for DeepSeek/Kimi/GLM; `32,768` for Nemotron).
+- **Zero random seeds:** All statistical power comes from paired cross-domain breadth across **100 strictly open-ended, non-saturated tasks** spanning 4 mainstream 2025 benchmarks.
 
-### Axis B — 6-Rung Prompting-to-Harness Diversity Ladder (`B0 → B5`)
-All 6 rungs are run on **each** homogeneous backbone (`D`, `K`, `G`) under `island_crossover` and averaged `1/3 D + 1/3 K + 1/3 G`:
+---
 
-| Rung | Code in CSVs | Plain-English Description |
+## 2. The 4 Open-Weight Model Families
+
+| Short Code | Model Family | OpenRouter Model ID | Reasoning Effort |
+|:---:|---|---|---|
+| `D` | DeepSeek | `deepseek/deepseek-v4.1-flash-1017` | `high` |
+| `K` | Kimi | `moonshotai/kimi-k3.1-pro` | `high` |
+| `G` | GLM | `z-ai/glm-5.3-flash` | `high` |
+| `N` | Nemotron | `nvidia/nemotron-3-ultra-550b-a55b` | `high` |
+
+---
+
+## 3. Condition ID Decoder (Exact `1/4 D + 1/4 K + 1/4 G + 1/4 N` Marginal Balance)
+
+Every heterogeneity level `K ∈ {1, 2, 3, 4}` uses an **exact 25% marginal share** of each of the 4 model families so stronger models never skew level averages:
+
+### Progressive Heterogeneity at `N = 4` Agents × 3 Rounds (`12` LLM calls / run)
+
+| Level | Shannon Entropy | Condition IDs (`--suite swarm11`) | Roster Composition |
+|---|---:|---|---|
+| **`K = 1` (Homogeneous)** | `0.00 bits` | `S4_K1_DDDD`, `S4_K1_KKKK`, `S4_K1_GGGG`, `S4_K1_NNNN` | 4 identical copies of 1 family |
+| **`K = 2` (2 Families)** | `1.00 bits` | `S4_K2_DDKK`, `S4_K2_GGNN` | 2 + 2 balanced pairs |
+| **`K = 3` (3 Families)** | `1.50 bits` | `S4_K3_DDKG`, `S4_K3_KKGN`, `S4_K3_GGND`, `S4_K3_NNDK` | Cyclic 2 + 1 + 1 balanced quartets |
+| **`K = 4` (Full Hetero)** | `2.00 bits` | `S4_K4_DKGN` | 1 DeepSeek + 1 Kimi + 1 GLM + 1 Nemotron |
+
+*No-Board Independent Best-of-N Controls (ADRS fast benchmark):* `I4_K1_{DDDD,KKKK,GGGG,NNNN}` and `I4_K4_DKGN` run the exact same `4 × 3 = 12` call budget with peer room communication removed, isolating the interaction between heterogeneity and open communication.
+
+### Swarm-Size Scaling at `N = 16` Agents × 3 Rounds (`48` LLM calls / run)
+
+| Level | Condition IDs (`--suite n16`) | Roster Composition |
 |---|---|---|
-| **B0** | `H0_base` | **Baseline:** Identical standard prompt for all 3 agents, identical temperature `T = 0.4`. |
-| **B1** | `P1_temp` | **Temperature Diversity:** Identical `H0_base` prompt, diverse sampling temperatures `T = (0.1, 0.5, 0.9)`. |
-| **B2** | `H1_persona` | **Surface Personas:** Stylistic identity labels (*Scholar / Bold Hacker / Zen Minimalist* or domain equivalents), no methodological guidance. |
-| **B3** | `P2_cognitive` | **Pure Cognitive-Strategy Prompting:** Three domain-general reasoning strategies (*First-Principles Structural Decomposer* / *Contrarian Anti-Consensus Explorer* / *Systematic Adversarial Stress-Tester*), zero domain hints and zero extra tools. |
-| **B4** | `H2_skills` | **Domain Functional Skills:** Three benchmark-specific specialist engineering/scientific roles (e.g., Algorithmic Reformulator / Low-Level Cython-Numba Compiler / Edge-Case Stabilizer), zero extra tools. |
-| **B5** | `H3_harness` | **Asymmetric Diagnostic Tool Harness:** `H2_skills` plus **distinct programmatic diagnostic probes per agent** computed strictly on dev/train data (e.g., Scaling Probe / `cProfile` Hotspots / Per-Instance Diagnostics on AlgoTune; Monotonicity Probe / Residual Basis Correlation / Core-vs-Tail Drift Audit on SRBench; Input Scale Probe / Timing Headroom / Worst-Seed Judge Forensics on ALE-Bench). |
-
-### Axis C — Collaboration Topologies (All Strictly 12 Calls / Task)
-| Code | Calls (Code / Talk) | How the 3 Agents Interact |
-|---|:---:|---|
-| `isolated` | 12 / 0 | Zero communication; 3 independent 4-round trajectories, best dev candidate selected at the end. |
-| `island` (`island_crossover`) | 12 / 0 | Rounds 1–2 isolated; Rounds 3–4 each agent sees peers' best verified code for cross-pollination. |
-| `shared` (`shared_pool`) | 12 / 0 | Round 1 parallel; Rounds 2–4 all agents refine the single verifier-gated global-best code. |
-| `discuss` (`discuss_critique`) | 9 / 3 | Round 1 code → Round 2 structured cross-agent critique & fusion blueprint (no code) → Rounds 3–4 fused code. |
-| `debate2` (`debate_2round`) | 6 / 6 | Round 1 code → Round 2 critique → Round 3 rebuttal & consensus → Round 4 final code. |
-| `role_pipeline` | 12 sequential | 4 cycles of sequential handoff (`Architect → Kernel Compiler → Boundary Auditor`), tested with model-aligned (`D→K→G`), swapped (`K→G→D`), and homogeneous (`D→D→D`, `G→G→G`) assignments (AlgoTune 45-condition deep-dive). |
+| **`N = 16` Homogeneous (`K = 1`)** | `S16_K1_D16`, `S16_K1_K16`, `S16_K1_G16`, `S16_K1_N16` | 16 copies of 1 family |
+| **`N = 16` Heterogeneous (`K = 4`)** | `S16_K4_DKGN4` | 4 DeepSeek + 4 Kimi + 4 GLM + 4 Nemotron |
 
 ---
 
-## 3. Metrics Reference
+## 4. Metrics & Emergent Self-Organization Telemetry
 
-- **AlgoTune (30 tasks):**
-  - **Test / OOD Speedup (HM & GM):** Official harmonic mean (HM, standard AlgoTune metric; penalizes regressions heavily) and geometric mean (GM) speedup over reference `solve()` across 12 unseen test instances and 6 unseen larger-scale OOD instances (`1.5×–3×` larger inputs), measured on a single pinned CPU core (`OMP_NUM_THREADS=1`).
-- **SRBench + LLM-SR (24 tasks):**
-  - **Skill Score = \(\log_{10}(1 / \text{clip}(\text{NMSE}, 10^{-12}, 1.0))\):** Higher is better (`0.0` = mean predictor baseline, `1.0` = 90% variance explained / \(R^2=0.90\), `2.0` = 99% / \(R^2=0.99\), `12.0` = exact analytical law recovery). Evaluated separately on sealed in-distribution (`id_test`) and sealed extrapolation (`ood_test`) regimes after BFGS parameter fitting (`MAX_NPARAMS=10`).
-- **ALE-Bench LITE (10 official tasks):**
-  - **AtCoder Human Elo Performance Rating & Human Percentile:** Computed via the exact official AtCoder `Standings`, `RelativeResults`, and `RankPerformanceMap` formulas from `SakanaAI/ALE-Bench` across all **2,200 official sealed `private_lite` seeds** per condition (`g++ -O2 -std=gnu++20` + official compiled Rust judges).
-- **Cross-Benchmark Pooled z-Score (`N = 64` tasks):**
-  - Because the 3 benchmarks use different native scales (`log(speedup)`, `log10(1/NMSE)`, `AtCoder Elo`), each task's scores are standardized to mean `0` and standard deviation `1` across the evaluated condition universe before pooling. Positive `z` = above average on that task; `Δz` = paired within-task difference across all 64 tasks.
-- **Effective Channel Count \(K^* = 2^{H(\rho)}\) (Yang et al., 2026):**
-  - Label-free spectral diversity of candidate code ASTs (Python AST for AlgoTune/SRBench; C++20 structural features for ALE-Bench), decomposed into **`K*_valid`** (valid passing solutions only) vs. **`K*_invalid`** (failing solutions only).
+All structural metrics are measured **purely post-hoc** without instructing or nudging agents:
+
+1. **Within-Task Standardized z-Score:** For every task, scores across the 11 `swarm11` conditions are z-scored (`(x - μ) / σ`) separately on Primary (dev/test) and Sealed/OOD splits so all 4 heterogeneous benchmarks aggregate cleanly on a shared dimensionless scale. Paired comparisons use two-sided Wilcoxon signed-rank tests and 5,000-resample paired bootstrap 95% CIs.
+2. **Realized Effective Channels (`K*_AST,valid`):** Label-free von Neumann entropy effective rank \(K^* = 2^{H(\rho)}\) (Yang et al., 2026, [arXiv:2602.03794](https://arxiv.org/abs/2602.03794)) computed over cosine-similarity matrices of normalized AST/token code representations across valid submissions, tracked both overall and round-by-round (`R1 → R2 → R3`) to diagnose **herding collapse vs. sustained exploration**.
+3. **Objective AST Code Forking & Hybridization (`R2+`):**
+   - **AST Fork Peer %:** Fraction of Round 2–3 valid submissions whose nearest prior-round AST neighbor was authored by a *different agent*.
+   - **AST Cross-Family Fork %:** Fraction of Round 2–3 valid submissions whose nearest prior-round AST neighbor was authored by a *different model family* (despite hidden model identities).
+   - **AST Hybrid %:** Fraction of Round 2–3 valid submissions combining distinct AST subtrees/motifs from `>= 2` prior-round agents.
+   - **Champion Cross-Family Lineage %:** Fraction of winning solutions whose nearest prior-round AST parent was written by a different model family.
+
+---
+
+## 5. Benchmarks & Verified Citations (100 Open-Ended Tasks)
+
+| Benchmark | Venue & Citation | Tasks | Verifier & Sealed/OOD Split |
+|---|---|---:|---|
+| **ADRS Systems** | UC Berkeley SkyLab (2025), [arXiv:2512.14806](https://arxiv.org/abs/2512.14806) | **4** | Real AWS Spot traces (`cant_be_late`), multi-cloud broadcast (`cloudcast`), KV-cache SQL reordering (`llm_sql`), DB transaction scheduling (`txn_scheduling`); dev → sealed unseen workloads/traces. |
+| **AlphaEvolve Maths** | Google DeepMind (2025), [arXiv:2506.13131](https://arxiv.org/abs/2506.13131) | **16** | Exact Python/SciPy mathematical construction verifiers (circle/hexagon packings, Heilbronn, autocorrelations, Erdos overlap, kissing number 9D, cap sets, etc.); dev `n` → sealed larger OOD `n` + fresh seed. |
+| **AlgoTune** | NeurIPS 2025 D&B, [arXiv:2507.15887](https://arxiv.org/abs/2507.15887) | **55** | Single-CPU-core pinned Python/NumPy/SciPy/Numba/`-O3` Cython speedup vs. reference `solve` with exact `is_solution` checks; dev → sealed test → 2× larger OOD inputs. |
+| **ALE-Bench** | NeurIPS 2025 D&B, [arXiv:2506.09050](https://arxiv.org/abs/2506.09050) | **25** | C++20 (`g++ -O2`) on official AtCoder Heuristic Contest tasks with native Rust judges; 5 public seeds → 100–300 sealed `private_lite` seeds scored by exact AtCoder Human Elo Performance. |
+
+*(Legacy V1 predefined-org & SRBench traces are preserved separately on the [`v1-traces`](https://github.com/AI4Collaboration/SwarmHetero/tree/v1-traces) branch as a standalone archive.)*

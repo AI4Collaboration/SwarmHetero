@@ -24,11 +24,18 @@ from swarm_diversity.alebench.data import ALEProblem, CACHE_DIR
 
 PRIV_CACHE_DIR = CACHE_DIR / "priv_eval_cache"
 PRIV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+PUB_CACHE_DIR = CACHE_DIR / "pub_eval_cache"
+PUB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-# Global dedicated-core pool so concurrent evaluations saturate all cores with zero core-sharing contention
-_N_TOTAL_CORES = max(1, os.cpu_count() or 4)
+# Global dedicated-core pool so concurrent evaluations saturate allowed cores with zero core-sharing contention
+_ALE_CORES_ENV = os.environ.get("ALE_CORES", "").strip()
+if _ALE_CORES_ENV:
+    _CORE_IDS = [int(x) for x in _ALE_CORES_ENV.split(",") if x.strip().isdigit()]
+else:
+    _CORE_IDS = list(range(max(1, os.cpu_count() or 4)))
+_N_TOTAL_CORES = max(1, len(_CORE_IDS))
 _CORE_QUEUE: "queue.Queue[int]" = queue.Queue()
-for _cid in range(_N_TOTAL_CORES):
+for _cid in _CORE_IDS:
     _CORE_QUEUE.put(_cid)
 
 
@@ -107,6 +114,14 @@ def _parse_score_from_stderr(stderr: str, stdout: str = "") -> tuple[int | None,
 
 def _preexec_limits(mem_bytes: int, core_id: int | None) -> Any:
     def _fn() -> None:
+        try:
+            # Match AtCoder / official ALE-Bench unlimited stack (bounded by RLIMIT_AS) so large stack DP/DFS never SIGSEGVs
+            stack_lim = min(mem_bytes, 512 * 1024 * 1024)
+            soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+            new_soft = stack_lim if (hard == resource.RLIM_INFINITY or stack_lim <= hard) else hard
+            resource.setrlimit(resource.RLIMIT_STACK, (new_soft, hard))
+        except Exception:
+            pass
         try:
             resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
         except Exception:
@@ -231,7 +246,7 @@ class ALEEvaluator:
 
     def __init__(self, prob: ALEProblem, n_cores: int = 4) -> None:
         self.prob = prob
-        self.n_cores = max(1, min(n_cores, os.cpu_count() or 4))
+        self.n_cores = max(1, min(n_cores, _N_TOTAL_CORES))
 
     def build_input_structure_probe(self) -> str:
         """H3 Agent 0 diagnostic tool: analyzes the 5 public_lite input files strictly (zero private leakage)."""
@@ -265,6 +280,21 @@ class ALEEvaluator:
         return bin_p, ""
 
     def evaluate_public(self, code: str, probe_mode: str = "") -> ALEEvalResult:
+        chash = hashlib.sha256(f"v2:{self.prob.problem_id}:{probe_mode}:{code}".encode("utf-8")).hexdigest()[:24]
+        cache_f = PUB_CACHE_DIR / f"{self.prob.problem_id}_{chash}.json"
+        if cache_f.exists():
+            try:
+                d = json.loads(cache_f.read_text(encoding="utf-8"))
+                return ALEEvalResult(
+                    compiled=d["compiled"], all_ac=d["all_ac"], ac_count=d["ac_count"],
+                    n_cases=d["n_cases"], overall_score=d["overall_score"],
+                    mean_ac_score=d["mean_ac_score"], mean_elapsed_s=d["mean_elapsed_s"],
+                    max_elapsed_s=d["max_elapsed_s"], compile_error=d.get("compile_error", ""),
+                    probe_text=d.get("probe_text", ""),
+                )
+            except Exception:
+                pass
+
         with tempfile.TemporaryDirectory(prefix=f"ale_{self.prob.problem_id}_") as td:
             sol_bin, cerr = self._compile(code, Path(td))
             if sol_bin is None:
@@ -333,7 +363,7 @@ class ALEEvaluator:
                 f"  worst_seed_judge_msg: {worst.message or 'AC (no violation; inspect why objective lags best seed)'}"
             )
 
-        return ALEEvalResult(
+        res_obj = ALEEvalResult(
             compiled=True,
             all_ac=all_ac,
             ac_count=len(ac_cases),
@@ -345,6 +375,18 @@ class ALEEvaluator:
             cases=cases,
             probe_text=probe_txt,
         )
+        try:
+            tmp_f = cache_f.with_suffix(f".{os.getpid()}.tmp")
+            tmp_f.write_text(json.dumps({
+                "compiled": True, "all_ac": all_ac, "ac_count": len(ac_cases),
+                "n_cases": len(cases), "overall_score": overall, "mean_ac_score": mean_sc,
+                "mean_elapsed_s": mean_t, "max_elapsed_s": max_t, "compile_error": "",
+                "probe_text": probe_txt,
+            }), encoding="utf-8")
+            os.replace(tmp_f, cache_f)
+        except Exception:
+            pass
+        return res_obj
 
     def evaluate_private(self, code: str) -> ALEEvalResult:
         """Official sealed private_lite evaluation across ALL private_lite seeds + exact Human Elo rating."""

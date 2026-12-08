@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import cProfile
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -12,6 +13,7 @@ import math
 import os
 import pickle
 import pstats
+import re
 import shutil
 import subprocess
 import sys
@@ -29,18 +31,20 @@ from swarm_diversity.config import ALGOTUNE_TASKS_DIR, RESULTS_DIR, TASKS_BY_NAM
 
 
 def _install_algotune_shim() -> None:
-    """Register minimal AlgoTuneTasks.base module so vendored tasks import unmodified."""
+    """Register minimal AlgoTuneTasks.base & algotune_tasks.base shims so all 55 vendored tasks import unmodified."""
     if "AlgoTuneTasks.base" in sys.modules:
         return
     pkg = types.ModuleType("AlgoTuneTasks")
     pkg.__path__ = [str(ALGOTUNE_TASKS_DIR)]
     sys.modules["AlgoTuneTasks"] = pkg
+    sys.modules["algotune_tasks"] = pkg
 
     base_path = ALGOTUNE_TASKS_DIR / "base.py"
     spec = importlib.util.spec_from_file_location("AlgoTuneTasks.base", base_path)
     assert spec and spec.loader
     base_mod = importlib.util.module_from_spec(spec)
     sys.modules["AlgoTuneTasks.base"] = base_mod
+    sys.modules["algotune_tasks.base"] = base_mod
     spec.loader.exec_module(base_mod)
 
 
@@ -282,9 +286,18 @@ t_wall0 = time.perf_counter()
 # Step 1: Optional Cython compilation (excluded from solve timing, AlgoTune §2.3)
 cython_code = payload.get("cython_code") or ""
 if cython_code.strip():
+    import re as _re
+    raw_low = cython_code.lower()
+    use_cpp = any(tok in raw_low for tok in (
+        "// cpp", "language = c++", "language=c++", "libcpp", "cython.operator",
+        'cdef extern from "<', "cdef extern from '<", "std::",
+    ))
+    # Strip invalid C-style `// cpp` marker lines so Cython never syntax-errors on them
+    clean_cy = _re.sub(r"(?m)^\s*//\s*cpp\b.*$", "# distutils: language = c++", cython_code)
     pyx_path = workdir / "_fast_ext.pyx"
-    pyx_path.write_text(cython_code, encoding="utf-8")
-    setup_code = """
+    pyx_path.write_text(clean_cy, encoding="utf-8")
+    compile_args = ["-O3", "-march=native", "-ffast-math"] + (["-std=c++17"] if use_cpp else [])
+    setup_code = f"""
 from setuptools import setup, Extension
 from Cython.Build import cythonize
 import numpy as np
@@ -293,17 +306,17 @@ ext = Extension(
     "_fast_ext",
     ["_fast_ext.pyx"],
     include_dirs=[np.get_include()],
-    extra_compile_args=["-O3", "-march=native", "-ffast-math"],
-    language="c++" if "// cpp" in open("_fast_ext.pyx").read().lower() or "libcpp" in open("_fast_ext.pyx").read() else "c",
+    extra_compile_args={compile_args!r},
+    language={"'c++'" if use_cpp else "'c'"},
 )
-setup(ext_modules=cythonize([ext], compiler_directives={"language_level": "3"}))
+setup(ext_modules=cythonize([ext], compiler_directives={{"language_level": "3"}}))
 """
     (workdir / "setup.py").write_text(setup_code, encoding="utf-8")
     cproc = subprocess.run(
         [sys.executable, "setup.py", "build_ext", "--inplace"],
         capture_output=True,
         text=True,
-        timeout=35,
+        timeout=45,
     )
     if cproc.returncode != 0:
         err = (cproc.stderr or cproc.stdout)[-1200:]
@@ -517,6 +530,68 @@ write_res({
 '''
 
 
+CYTHON_SO_CACHE_DIR = Path("/tmp/bmk_cache/cython_so_cache")
+
+
+def precompile_cython(cython_code: str, timeout_s: float = 45.0) -> tuple[bool, Path | None, str]:
+    """Compile Cython/C++17 extension outside the single-core timing lock with content-addressed .so caching."""
+    if not cython_code or not cython_code.strip():
+        return True, None, ""
+    raw_low = cython_code.lower()
+    use_cpp = any(tok in raw_low for tok in (
+        "// cpp", "language = c++", "language=c++", "libcpp", "cython.operator",
+        'cdef extern from "<', "cdef extern from '<", "std::",
+    ))
+    clean_cy = re.sub(r"(?m)^\s*//\s*cpp\b.*$", "# distutils: language = c++", cython_code)
+    digest = hashlib.sha256((("cpp:" if use_cpp else "c:") + clean_cy).encode("utf-8")).hexdigest()[:24]
+    CYTHON_SO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached_so = CYTHON_SO_CACHE_DIR / f"_fast_ext_{digest}.so"
+    if cached_so.exists() and cached_so.stat().st_size > 1024:
+        return True, cached_so, ""
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"cy_build_{digest[:8]}_"))
+    try:
+        (tmp_dir / "_fast_ext.pyx").write_text(clean_cy, encoding="utf-8")
+        compile_args = ["-O3", "-march=native", "-ffast-math"] + (["-std=c++17"] if use_cpp else [])
+        setup_code = f"""
+from setuptools import setup, Extension
+from Cython.Build import cythonize
+import numpy as np
+
+ext = Extension(
+    "_fast_ext",
+    ["_fast_ext.pyx"],
+    include_dirs=[np.get_include()],
+    extra_compile_args={compile_args!r},
+    language={"'c++'" if use_cpp else "'c'"},
+)
+setup(ext_modules=cythonize([ext], compiler_directives={{"language_level": "3"}}))
+"""
+        (tmp_dir / "setup.py").write_text(setup_code, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "setup.py", "build_ext", "--inplace"],
+            cwd=str(tmp_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            return False, None, (proc.stderr or proc.stdout)[-1200:]
+        sos = list(tmp_dir.glob("_fast_ext*.so"))
+        if not sos:
+            return False, None, "Cython build produced no _fast_ext*.so artifact"
+        tmp_dest = CYTHON_SO_CACHE_DIR / f"_fast_ext_{digest}.{os.getpid()}.tmp.so"
+        shutil.copy2(sos[0], tmp_dest)
+        os.replace(tmp_dest, cached_so)
+        return True, cached_so, ""
+    except subprocess.TimeoutExpired:
+        return False, None, f"Cython compilation timed out (>{timeout_s:.0f}s)"
+    except Exception as exc:
+        return False, None, f"Cython compile exception: {type(exc).__name__}: {exc}"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def evaluate_solver(
     task_name: str,
     solver_code: str,
@@ -530,6 +605,7 @@ def evaluate_solver(
     enable_stress: bool = False,
     boundary_gate: bool = False,
     cache_dir: Path | None = None,
+    precompiled_so: Path | None = None,
 ) -> EvalResult:
     """Evaluate candidate solver in a fresh, CPU-pinned subprocess."""
     task_spec = TASKS_BY_NAME[task_name]
@@ -543,6 +619,12 @@ def evaluate_solver(
         workdir = tmp_root / "work"
         workdir.mkdir()
 
+        # Fast-path: reuse cached/precompiled Cython .so directly without invoking GCC inside timing lock!
+        effective_cython = cython_code
+        if precompiled_so is not None and precompiled_so.exists():
+            shutil.copy2(precompiled_so, workdir / "_fast_ext.so")
+            effective_cython = ""
+
         worker_path.write_text(_WORKER_SCRIPT, encoding="utf-8")
         payload = {
             "src_dir": str(Path(__file__).resolve().parents[1]),
@@ -553,7 +635,7 @@ def evaluate_solver(
             "repeats": repeats,
             "core_id": core_id,
             "solver_code": solver_code,
-            "cython_code": cython_code,
+            "cython_code": effective_cython,
             "enable_profile": enable_profile,
             "enable_scaling": enable_scaling,
             "enable_stress": enable_stress,

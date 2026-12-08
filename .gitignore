@@ -17,3 +17,4 @@ results/build_tmp/
 results/*/runs.jsonl
 results/*/pilot.log
 results/*/*.log
+results/*/.runner.lock

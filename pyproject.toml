@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "swarm-hetero"
 version = "0.2.0"
-description = "SwarmHetero: Empirical study of weights-based vs. prompting/harness heterogeneity and collaboration mechanisms in OSS LLM swarms across AlgoTune, SRBench+LLM-SR, and ALE-Bench LITE"
+description = "SwarmHetero: Self-Organizing Heterogeneous Swarming (K=1->2->3->4, N=4->16) across ADRS Systems, AlphaEvolve Maths, AlgoTune-55, and ALE-Bench-25 at uniform reasoning=high"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -210,6 +210,7 @@ class OpenRouterClient:
                         self._last_dispatch[spec.short_id] = time.perf_counter()
 
                 async with self._sem, model_sem:
+                    t0 = time.perf_counter()
                     async with self._client.stream(
                         "POST",
                         OPENROUTER_URL,

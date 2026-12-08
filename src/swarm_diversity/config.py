@@ -225,7 +225,12 @@ SWARM_N16_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec("S16_K4_DKGN4", 4, 16, ("deepseek", "kimi", "glm", "nemotron") * 4, "blackboard", 3, "scale16_k4", "Free N=16 blackboard swarm: 4D+4K+4G+4N (4 families)"),
 ]
 
-ALL_CONDITIONS: list[ConditionSpec] = list(SWARM_N4_CONDITIONS) + list(SWARM_N16_CONDITIONS)
+# Depth-vs-Breadth sequential self-revision ablation (1 agent x 12 sequential turns = strictly 12 calls)
+SEQUENTIAL_ABLATION_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec("S1_R12_K", 1, 1, ("kimi",), "independent", 12, "seq_1x12", "Single Kimi-K3.1-Pro x 12 sequential self-revision turns (12 calls)"),
+]
+
+ALL_CONDITIONS: list[ConditionSpec] = list(SWARM_N4_CONDITIONS) + list(SWARM_N16_CONDITIONS) + list(SEQUENTIAL_ABLATION_CONDITIONS)
 CONDITIONS_BY_ID: dict[str, ConditionSpec] = {c.condition_id: c for c in ALL_CONDITIONS}
 SWARM_N4_IDS: list[str] = [c.condition_id for c in SWARM_N4_CONDITIONS]
 SWARM_N4_FREE_CONDITIONS: list[ConditionSpec] = [c for c in SWARM_N4_CONDITIONS if c.mode == "blackboard"]

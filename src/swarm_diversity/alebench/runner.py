@@ -205,8 +205,21 @@ async def run_single_ale_experiment(
                 sys_p = _ALE_SYSTEM + INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
                 board_view = render_blackboard(
                     own_entries[a_idx], agent_idx=a_idx, score_key="pub_mean_ac_score", valid_key="pub_has_ac",
-                    code_lang="cpp", max_top_solutions=2, max_recent_notes=3, higher_is_better=higher_better,
+                    code_lang="cpp",
+                    max_top_solutions=2,
+                    max_recent_notes=12 if n_agents == 1 else 3,
+                    max_code_chars=16000 if n_agents == 1 else 2200,
+                    higher_is_better=higher_better,
                 )
+                if n_agents == 1 and own_entries[a_idx]:
+                    last_e = own_entries[a_idx][-1]
+                    board_view += (
+                        f"\n\n--- Your Immediately Preceding Turn (Round {last_e['round_idx']}) ---\n"
+                        f"Status: {'AC' if last_e.get('pub_all_ac') else 'PARTIAL/FAIL'} | "
+                        f"pub_mean_score={last_e.get('pub_mean_ac_score', 0):.5g} | "
+                        f"{last_e.get('summary_line', '')}"
+                        + (f" | error={last_e.get('error', '')[:200]}" if last_e.get("error") else "")
+                    )
             usr_p = f"{prob_header}\n\n{board_view}\n\nRound {round_idx}/{cond.rounds} — Agent {a_idx}: Make your contribution now (<= {0.88 * p.time_limit:.2f}s)."
             jobs.append(client.complete(cond.roster[a_idx], sys_p, usr_p, temperature=temps[a_idx], max_retries=3))
 

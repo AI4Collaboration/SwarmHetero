@@ -150,13 +150,16 @@ async def run_single_openended_experiment(
                 )
                 board_view = render_blackboard(
                     board_entries, agent_idx=a_idx, score_key="dev_score", valid_key="dev_valid",
-                    code_lang="python", max_top_solutions=4, max_recent_notes=10,
+                    code_lang="python",
+                    max_top_solutions=min(n_agents, 6),
+                    max_recent_notes=max(12, 2 * n_agents),
+                    max_code_chars=24000,
                 )
             else:
                 sys_p = _BASE_SYSTEM[benchmark] + INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
                 board_view = render_blackboard(
                     own_entries[a_idx], agent_idx=a_idx, score_key="dev_score", valid_key="dev_valid",
-                    code_lang="python", max_top_solutions=2, max_recent_notes=3,
+                    code_lang="python", max_top_solutions=2, max_recent_notes=12, max_code_chars=24000,
                 )
             usr_p = (
                 f"{spec.prompt_spec}\n\n{board_view}\n\n"

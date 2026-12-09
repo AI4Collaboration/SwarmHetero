@@ -3,12 +3,21 @@
 Zero predefined roles, zero predefined workflows, zero suggested action taxonomies.
 Agents sit in an open anonymized shared room (Agent 0..N-1) where anyone can freely write
 messages to peers and/or submit code to the automatic dev verifier. All emergent structure
-(herding vs differentiation K*(R1->R3), peer citation graphs, AST-based code forking/hybridization)
+(herding vs differentiation K*(R1->R4), peer citation graphs, AST-based code forking/hybridization)
 is measured purely post-hoc without nudging the swarm.
+
+V3 Full-Harness Upgrades:
+- Un-truncated peer code visibility (max_code_chars=24000, matching 1M-context frontier models)
+- Full Cython kernel (_fast_ext.pyx) visibility alongside solver.py on AlgoTune
+- Custom rank_key_fn support (strict (all_ac, ac_count, score) ranking on ALE-Bench)
+- Swarm-size-adaptive message window (max_recent_notes >= 2*N so zero agents are dropped at N=12/18)
+- Peer failure error tags surfaced in room transcript to prevent collective dead-end repetition
+- AST feature extraction incorporates Cython code when present
 """
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 from collections import Counter
@@ -49,7 +58,7 @@ def parse_swarm_metadata(text: str, has_code: bool) -> ParsedSwarmOutput:
         return ParsedSwarmOutput("", "chat_only" if not has_code else "code", [], "")
     # Extract free-form natural-language message outside fenced code blocks
     no_code = re.sub(r"```[\s\S]*?```", "", text).strip()
-    note = " ".join(no_code.split())[:600]
+    note = " ".join(no_code.split())[:1500]
     mentioned = sorted(set(int(x) for x in re.findall(r"\bagent\s*#?\s*(\d+)\b", note, flags=re.I)))
     action = "code" if has_code else "chat_only"
     return ParsedSwarmOutput(
@@ -66,53 +75,76 @@ def render_blackboard(
     score_key: str,
     valid_key: str,
     code_lang: str,
-    max_top_solutions: int = 4,
-    max_recent_notes: int = 12,
-    max_code_chars: int = 2200,
+    max_top_solutions: int = 6,
+    max_recent_notes: int = 16,
+    max_code_chars: int = 24000,
+    max_note_chars: int = 1200,
     higher_is_better: bool = True,
+    rank_key_fn: Callable[[dict[str, Any]], Any] | None = None,
 ) -> str:
-    """Render anonymized open room transcript & verified submissions (works cleanly for N=4 and N=16)."""
+    """Render anonymized open room transcript & full verified submissions (cleanly scales N=3..24)."""
     if not entries:
         return "=== SHARED ROOM (Round 1 — Empty) ===\nNo messages or verified submissions yet."
 
     parts: list[str] = ["=== SHARED ROOM TRANSCRIPT & VERIFIED SUBMISSIONS ==="]
 
-    # 1. Free-form room messages (recent window)
-    noted = [e for e in entries if e.get("board_note")]
-    if noted:
-        parts.append("\n--- Recent Messages ---")
-        for e in noted[-max_recent_notes:]:
+    def _entry_rank(e: dict[str, Any]) -> Any:
+        if rank_key_fn is not None:
+            return rank_key_fn(e)
+        sc = float(e.get(score_key, 0.0))
+        return sc if higher_is_better else -sc
+
+    # 1. Free-form room messages & concise failure tags (recent window scaled to swarm size)
+    visible_events = [e for e in entries if e.get("board_note") or (e.get("code") and not e.get(valid_key))]
+    if visible_events:
+        parts.append("\n--- Recent Room Activity ---")
+        for e in visible_events[-max_recent_notes:]:
             who = f"Agent {e['agent_idx']}" + (" (you)" if e["agent_idx"] == agent_idx else "")
             if e.get("code"):
-                vtag = f"dev={e[score_key]:.4g}" if e.get(valid_key) else "dev=INVALID"
+                if e.get(valid_key):
+                    extra = f" | {e['summary_line']}" if e.get("summary_line") else ""
+                    vtag = f"dev={e[score_key]:.4g}{extra}"
+                else:
+                    err_snip = str(e.get("error", "")).replace("\n", " ").strip()[:110]
+                    vtag = f"dev=FAIL({err_snip})" if err_snip else "dev=INVALID"
             else:
                 vtag = "message-only"
-            parts.append(f"[Round {e['round_idx']} | {who} | {vtag}]: {e['board_note'][:320]}")
+            note_txt = (e.get("board_note") or "").strip()[:max_note_chars]
+            if note_txt:
+                parts.append(f"[Round {e['round_idx']} | {who} | {vtag}]: {note_txt}")
+            else:
+                parts.append(f"[Round {e['round_idx']} | {who} | {vtag}]")
 
-    # 2. Verified submissions posted in the room (best per distinct agent, top K to fit context at N=16)
+    # 2. Verified submissions posted in the room (best per distinct agent, full un-truncated code + Cython kernel!)
     valid_entries = [e for e in entries if e.get(valid_key) and e.get("code")]
     if valid_entries:
         best_per_agent: dict[int, dict[str, Any]] = {}
         for e in valid_entries:
             ai = int(e["agent_idx"])
             cur = best_per_agent.get(ai)
-            if cur is None or (e[score_key] > cur[score_key] if higher_is_better else e[score_key] < cur[score_key]):
+            if cur is None or _entry_rank(e) > _entry_rank(cur):
                 best_per_agent[ai] = e
-        ranked = sorted(best_per_agent.values(), key=lambda e: e[score_key], reverse=higher_is_better)[:max_top_solutions]
+        ranked = sorted(best_per_agent.values(), key=_entry_rank, reverse=True)[:max_top_solutions]
         parts.append(f"\n--- Verified Code in Room (Top {len(ranked)}) ---")
         for rank_i, e in enumerate(ranked, 1):
             who = f"Agent {e['agent_idx']}" + (" (you)" if e["agent_idx"] == agent_idx else "")
             extra = f" | {e['summary_line']}" if e.get("summary_line") else ""
-            parts.append(
-                f"#{rank_i} [Round {e['round_idx']} | {who} | verified_dev={e[score_key]:.5g}{extra}]\n"
-                f"```{code_lang}\n{e['code'][:max_code_chars]}\n```"
-            )
+            header = f"#{rank_i} [Round {e['round_idx']} | {who} | verified_dev={e[score_key]:.5g}{extra}]"
+            blocks = [header]
+            cy = (e.get("cython_code") or "").strip()
+            if cy:
+                cy_body = cy[:max_code_chars] + ("\n# ... [truncated]" if len(cy) > max_code_chars else "")
+                blocks.append(f"```cython\n{cy_body}\n```")
+            code_txt = e["code"]
+            code_body = code_txt[:max_code_chars] + ("\n# ... [truncated]" if len(code_txt) > max_code_chars else "")
+            blocks.append(f"```{code_lang}\n{code_body}\n```")
+            parts.append("\n".join(blocks))
 
     own = [e for e in entries if e["agent_idx"] == agent_idx]
     if own and own[-1].get("code") and not own[-1].get(valid_key):
         parts.append(
             f"\n--- Your Last Submission (Round {own[-1]['round_idx']} Failed) ---\n"
-            f"Error: {str(own[-1].get('error', ''))[:240]}"
+            f"Error: {str(own[-1].get('error', ''))[:320]}"
         )
 
     return "\n".join(parts)
@@ -128,28 +160,41 @@ def _cosine_bag(a: Counter[str], b: Counter[str]) -> float:
     return num / (da * db) if (da > 0 and db > 0) else 0.0
 
 
+def _call_feat_fn(code_feat_fn: Callable[..., Counter[str]], step: dict[str, Any]) -> Counter[str]:
+    code = step.get("code", "") or ""
+    cy = step.get("cython_code", "") or ""
+    if not code and not cy:
+        return Counter()
+    try:
+        sig = inspect.signature(code_feat_fn)
+        if len(sig.parameters) >= 2:
+            return code_feat_fn(code, cy)
+    except Exception:
+        pass
+    return code_feat_fn(code)
+
+
 def compute_emergent_swarm_metrics(
     roster: Sequence[str],
     steps: Sequence[dict[str, Any]],
-    code_feat_fn: Callable[[str], Counter[str]],
+    code_feat_fn: Callable[..., Counter[str]],
     valid_key: str,
     best_step: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Measure purely post-hoc emergent swarm dynamics (diversity, herding, AST ancestry, peer mentions)."""
     code_steps = [s for s in steps if s.get("code")]
-    valid_codes = [s["code"] for s in code_steps if s.get(valid_key)]
-    invalid_codes = [s["code"] for s in code_steps if not s.get(valid_key)]
-    all_codes = [s["code"] for s in code_steps]
+    valid_steps = [s for s in code_steps if s.get(valid_key)]
+    invalid_steps = [s for s in code_steps if not s.get(valid_key)]
     all_notes = [s.get("board_note", "") for s in steps if s.get("board_note")]
 
     # Round-by-round K*_valid trajectory (detects herding collapse vs sustained exploration)
     k_by_round: dict[str, float] = {}
     for r_idx in sorted(set(int(s["round_idx"]) for s in steps)):
-        rcodes = [s["code"] for s in code_steps if int(s["round_idx"]) == r_idx and s.get(valid_key)]
-        k_by_round[f"k_valid_r{r_idx}"] = effective_channel_count([code_feat_fn(c) for c in rcodes])[0]
+        rsteps = [s for s in code_steps if int(s["round_idx"]) == r_idx and s.get(valid_key)]
+        k_by_round[f"k_valid_r{r_idx}"] = effective_channel_count([_call_feat_fn(code_feat_fn, s) for s in rsteps])[0]
 
-    # Post-hoc AST similarity lineage: for every R2+ valid code step, find closest prior-round code!
-    feats_cache = [code_feat_fn(s["code"]) if s.get("code") else Counter() for s in steps]
+    # Post-hoc AST similarity lineage (includes Cython kernel features when present!)
+    feats_cache = [_call_feat_fn(code_feat_fn, s) for s in steps]
     r2plus = [(i, s) for i, s in enumerate(steps) if int(s["round_idx"]) >= 2]
     peer_mention_cnt = 0
     cross_fam_mention_cnt = 0
@@ -194,7 +239,7 @@ def compute_emergent_swarm_metrics(
     champ_cross_fam_ast = False
     champ_from_peer_ast = False
     if best_step and best_step.get("code") and int(best_step.get("round_idx", 1)) >= 2:
-        cb = code_feat_fn(best_step["code"])
+        cb = _call_feat_fn(code_feat_fn, best_step)
         my_a = int(best_step["agent_idx"])
         my_fam = roster[my_a]
         priors = [
@@ -210,12 +255,12 @@ def compute_emergent_swarm_metrics(
 
     return {
         "weight_entropy_bits": shannon_entropy_bits(roster),
-        "k_star_ast_all": effective_channel_count([code_feat_fn(c) for c in all_codes])[0],
-        "k_star_ast_valid": effective_channel_count([code_feat_fn(c) for c in valid_codes])[0],
-        "k_star_ast_invalid": effective_channel_count([code_feat_fn(c) for c in invalid_codes])[0],
+        "k_star_ast_all": effective_channel_count([_call_feat_fn(code_feat_fn, s) for s in code_steps])[0],
+        "k_star_ast_valid": effective_channel_count([_call_feat_fn(code_feat_fn, s) for s in valid_steps])[0],
+        "k_star_ast_invalid": effective_channel_count([_call_feat_fn(code_feat_fn, s) for s in invalid_steps])[0],
         "k_star_notes": effective_channel_count([extract_text_features(t) for t in all_notes])[0],
         **k_by_round,
-        "valid_code_rate": len(valid_codes) / max(len(code_steps), 1),
+        "valid_code_rate": len(valid_steps) / max(len(code_steps), 1),
         "n_code_steps": len(code_steps),
         "n_chat_only_steps": len(steps) - len(code_steps),
         "note_rate": len(all_notes) / max(len(steps), 1),

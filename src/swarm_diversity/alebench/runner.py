@@ -190,6 +190,12 @@ async def run_single_ale_experiment(
         return await loop.run_in_executor(None, lambda: ev.evaluate_private(code))
 
     higher_better = (p.score_type != "minimize")
+
+    def _ale_board_rank(e: dict[str, Any]) -> tuple[int, int, float]:
+        sc = float(e.get("pub_mean_ac_score", 0.0))
+        obj = (-sc if sc > 0 else -1e18) if p.score_type == "minimize" else sc
+        return (1 if e.get("pub_all_ac") else 0, int(e.get("pub_ac_count", 0)), obj)
+
     for round_idx in range(1, cond.rounds + 1):
         jobs = []
         for a_idx in range(n_agents):
@@ -199,7 +205,12 @@ async def run_single_ale_experiment(
                 )
                 board_view = render_blackboard(
                     board_entries, agent_idx=a_idx, score_key="pub_mean_ac_score", valid_key="pub_has_ac",
-                    code_lang="cpp", max_top_solutions=4, max_recent_notes=10, higher_is_better=higher_better,
+                    code_lang="cpp",
+                    max_top_solutions=min(n_agents, 6),
+                    max_recent_notes=max(12, 2 * n_agents),
+                    max_code_chars=24000,
+                    higher_is_better=higher_better,
+                    rank_key_fn=_ale_board_rank,
                 )
             else:
                 sys_p = _ALE_SYSTEM + INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
@@ -207,9 +218,10 @@ async def run_single_ale_experiment(
                     own_entries[a_idx], agent_idx=a_idx, score_key="pub_mean_ac_score", valid_key="pub_has_ac",
                     code_lang="cpp",
                     max_top_solutions=2,
-                    max_recent_notes=12 if n_agents == 1 else 3,
-                    max_code_chars=16000 if n_agents == 1 else 2200,
+                    max_recent_notes=12 if n_agents == 1 else 6,
+                    max_code_chars=24000,
                     higher_is_better=higher_better,
+                    rank_key_fn=_ale_board_rank,
                 )
                 if n_agents == 1 and own_entries[a_idx]:
                     last_e = own_entries[a_idx][-1]

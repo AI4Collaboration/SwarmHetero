@@ -23,6 +23,11 @@ from swarm_diversity.config import (
     SWARM_N4_FREE_IDS,
     SWARM_N4_IDS,
     SWARM_N16_IDS,
+    V3_N3_IDS,
+    V3_N6_IDS,
+    V3_N12_IDS,
+    V3_N18_IDS,
+    V3_SCALE_IDS,
 )
 from swarm_diversity.openrouter_client import BudgetExceededError, OpenRouterClient
 
@@ -45,7 +50,7 @@ def load_completed(runs_file: Path) -> set[tuple[str, str]]:
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=Path, default=Path("results/alebench_swarm"))
-    ap.add_argument("--suite", choices=["n4", "swarm11", "n16"], default="swarm11")
+    ap.add_argument("--suite", choices=["n4", "swarm11", "n16", "v3_n3", "v3_n6", "v3_n12", "v3_n18", "v3_scale"], default="v3_n3")
     ap.add_argument("--task-suite", choices=["scale8", "fast25"], default="fast25")
     ap.add_argument("--conditions", nargs="*", default=None)
     ap.add_argument("--tasks", nargs="*", default=None)
@@ -64,9 +69,11 @@ async def main() -> None:
         sys.exit(1)
     runs_file = out_dir / "runs.jsonl"
 
-    cond_ids = args.conditions or (
-        list(SWARM_N16_IDS) if args.suite == "n16" else (list(SWARM_N4_FREE_IDS) if args.suite == "swarm11" else list(SWARM_N4_IDS))
-    )
+    _suite_map = {
+        "n4": SWARM_N4_IDS, "swarm11": SWARM_N4_FREE_IDS, "n16": SWARM_N16_IDS,
+        "v3_n3": V3_N3_IDS, "v3_n6": V3_N6_IDS, "v3_n12": V3_N12_IDS, "v3_n18": V3_N18_IDS, "v3_scale": V3_SCALE_IDS,
+    }
+    cond_ids = args.conditions or list(_suite_map[args.suite])
     if args.tasks:
         task_ids = args.tasks
     elif args.task_suite == "scale8":

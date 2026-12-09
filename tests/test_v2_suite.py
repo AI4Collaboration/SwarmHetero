@@ -103,9 +103,62 @@ def test_algotune_and_stats() -> None:
     print("  [PASS] test_algotune_and_stats (55-task shim + paired Wilcoxon/bootstrap)")
 
 
+def test_v3_full_harness_and_dkg_balance() -> None:
+    from swarm_diversity.config import V3_N3_CONDITIONS, V3_N6_CONDITIONS, V3_N12_CONDITIONS, V3_N18_CONDITIONS
+
+    # Exact 1/3 D + 1/3 K + 1/3 G balance across every V3 level (ZERO Nemotron)
+    for tag, grp in [
+        ("v3_n3_k1", [c for c in V3_N3_CONDITIONS if c.k_families == 1]),
+        ("v3_n3_k2", [c for c in V3_N3_CONDITIONS if c.k_families == 2]),
+        ("v3_n3_k3", [c for c in V3_N3_CONDITIONS if c.k_families == 3]),
+    ]:
+        cnt = Counter(m for c in grp for m in c.roster)
+        assert set(cnt.keys()) == {"deepseek", "kimi", "glm"} and len(set(cnt.values())) == 1, f"Unbalanced {tag}: {cnt}"
+        for c in grp:
+            assert len(c.roster) * c.rounds == 12
+    for grp, exp_n in [(V3_N6_CONDITIONS, 6), (V3_N12_CONDITIONS, 12), (V3_N18_CONDITIONS, 18)]:
+        assert len(grp) == 4
+        for c in grp:
+            assert c.swarm_size == exp_n and c.rounds == 4 and "nemotron" not in c.roster
+
+    # Verify full-harness blackboard: 10KB code un-truncated, Cython rendered, ALE strict AC ranking, peer fail tags!
+    big_py = "def solve(x):\n" + "    x = x + 1\n" * 600 + "    return x\n"  # >8000 chars
+    cy_src = "# distutils: language = c++\ncpdef int fast_kernel(int n): return n * 2\n"
+    entries = [
+        {"round_idx": 1, "agent_idx": 0, "board_note": "Cython kernel note", "code": big_py, "cython_code": cy_src, "dev_valid": True, "dev_score": 42.0, "summary_line": "cython=yes"},
+        {"round_idx": 1, "agent_idx": 1, "board_note": "", "code": "bad()", "cython_code": "", "dev_valid": False, "dev_score": 0.0, "error": "TLE: Exceeded 2.0s"},
+    ]
+    bb = render_blackboard(entries, agent_idx=2, score_key="dev_score", valid_key="dev_valid", code_lang="python")
+    assert "return x" in bb, "Code should NOT be truncated at 2200 chars!"
+    assert "```cython" in bb and "fast_kernel" in bb, "Cython kernel MUST be visible on blackboard!"
+    assert "TLE: Exceeded 2.0s" in bb, "Peer failure tag should be visible in room activity!"
+
+    # Verify ALE strict ranking: 5/5 AC beats 1/5 partial AC even on minimize with smaller score
+    ale_entries = [
+        {"round_idx": 1, "agent_idx": 0, "code": "int main(){return 0;}", "pub_has_ac": True, "pub_all_ac": False, "pub_ac_count": 1, "pub_mean_ac_score": 5.0},
+        {"round_idx": 1, "agent_idx": 1, "code": "int main(){return 1;}", "pub_has_ac": True, "pub_all_ac": True, "pub_ac_count": 5, "pub_mean_ac_score": 50.0},
+    ]
+    bb_ale = render_blackboard(
+        ale_entries, agent_idx=2, score_key="pub_mean_ac_score", valid_key="pub_has_ac", code_lang="cpp",
+        higher_is_better=False,
+        rank_key_fn=lambda e: (1 if e.get("pub_all_ac") else 0, int(e.get("pub_ac_count", 0)), -float(e.get("pub_mean_ac_score", 0.0))),
+    )
+    assert bb_ale.index("Agent 1") < bb_ale.index("Agent 0"), "5/5 AC MUST rank above 1/5 partial AC on ALE minimize!"
+
+    # Verify Cython-aware K*_AST separates identical solver.py wrappers with different Cython kernels
+    steps_cy = [
+        {"round_idx": 1, "agent_idx": 0, "code": "import _fast_ext\nclass Solver:\n def solve(self,p): return _fast_ext.f(p)", "cython_code": "from libcpp.vector cimport vector\ncdef int a(int x) nogil: return x", "dev_valid": True},
+        {"round_idx": 1, "agent_idx": 1, "code": "import _fast_ext\nclass Solver:\n def solve(self,p): return _fast_ext.f(p)", "cython_code": "cdef double* p = NULL\nmemcpy(p, p, 8)\n", "dev_valid": True},
+    ]
+    em = compute_emergent_swarm_metrics(("deepseek", "kimi", "glm"), steps_cy, extract_ast_features, "dev_valid", steps_cy[0])
+    assert em["k_star_ast_valid"] > 1.05, f"Cython kernels must differentiate K*_AST! Got {em['k_star_ast_valid']}"
+    print("  [PASS] test_v3_full_harness_and_dkg_balance (6 harness fixes + exact 1/3 D+K+G symmetry)")
+
+
 if __name__ == "__main__":
     test_swarm_config_and_marginal_balance()
     test_blackboard_free_chat_and_posthoc_metrics()
     test_evaluators()
     test_algotune_and_stats()
+    test_v3_full_harness_and_dkg_balance()
     print("ALL PURE SELF-ORGANIZING SWARMHETERO TESTS PASSED!")

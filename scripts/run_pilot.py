@@ -23,6 +23,11 @@ from swarm_diversity.config import (
     SWARM_N4_FREE_CONDITIONS,
     SWARM_N16_CONDITIONS,
     TASKS_BY_NAME,
+    V3_N3_CONDITIONS,
+    V3_N6_CONDITIONS,
+    V3_N12_CONDITIONS,
+    V3_N18_CONDITIONS,
+    V3_SCALE_CONDITIONS,
 )
 from swarm_diversity.evaluator import build_or_load_dataset_cache
 from swarm_diversity.openrouter_client import BudgetExceededError, OpenRouterClient
@@ -40,14 +45,15 @@ async def main_async(args: argparse.Namespace) -> None:
         sys.exit(1)
     jsonl_path = run_dir / "runs.jsonl"
 
+    _suite_map = {
+        "n4": SWARM_N4_CONDITIONS, "swarm11": SWARM_N4_FREE_CONDITIONS, "n16": SWARM_N16_CONDITIONS,
+        "v3_n3": V3_N3_CONDITIONS, "v3_n6": V3_N6_CONDITIONS, "v3_n12": V3_N12_CONDITIONS,
+        "v3_n18": V3_N18_CONDITIONS, "v3_scale": V3_SCALE_CONDITIONS,
+    }
     if args.conditions:
         conditions = [CONDITIONS_BY_ID[c] for c in args.conditions]
-    elif args.suite == "n16":
-        conditions = list(SWARM_N16_CONDITIONS)
-    elif args.suite == "swarm11":
-        conditions = list(SWARM_N4_FREE_CONDITIONS)
     else:
-        conditions = list(SWARM_N4_CONDITIONS)
+        conditions = list(_suite_map[args.suite])
 
     if args.tasks:
         tasks = [TASKS_BY_NAME[t] for t in args.tasks]
@@ -116,7 +122,7 @@ async def main_async(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run Self-Organizing Blackboard Swarming on AlgoTune.")
     p.add_argument("--run-name", default="algotune_swarm")
-    p.add_argument("--suite", choices=["n4", "swarm11", "n16"], default="swarm11")
+    p.add_argument("--suite", choices=["n4", "swarm11", "n16", "v3_n3", "v3_n6", "v3_n12", "v3_n18", "v3_scale"], default="v3_n3")
     p.add_argument("--task-suite", choices=["scale12", "all55"], default="all55")
     p.add_argument("--conditions", nargs="*", default=None)
     p.add_argument("--tasks", nargs="*", default=None)

@@ -230,9 +230,58 @@ SEQUENTIAL_ABLATION_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec("S1_R12_K", 1, 1, ("kimi",), "independent", 12, "seq_1x12", "Single Kimi-K3.1-Pro x 12 sequential self-revision turns (12 calls)"),
 ]
 
-ALL_CONDITIONS: list[ConditionSpec] = list(SWARM_N4_CONDITIONS) + list(SWARM_N16_CONDITIONS) + list(SEQUENTIAL_ABLATION_CONDITIONS)
+# V3 Full-Harness Equal-Strength 3-OSS-Family Swarming (DeepSeek + Kimi + GLM, ZERO Nemotron, uniform reasoning=high):
+#   - Progressive heterogeneity at N = 3 x 4 rounds = 12 calls (exact 1/3 D + 1/3 K + 1/3 G balance at K=1, K=2, K=3!)
+#   - Multi-point Swarm-Size Scaling Law at N = 3 -> 6 -> 12 -> 18 (all x 4 rounds, exact 1/3 D + 1/3 K + 1/3 G balance!)
+V3_N3_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec("V3_N3_K1_DDD", 1, 3, ("deepseek", "deepseek", "deepseek"), "blackboard", 4, "v3_n3_k1", "V3 full-harness N=3 K=1: DeepSeek x3 (0.00b)"),
+    ConditionSpec("V3_N3_K1_KKK", 1, 3, ("kimi", "kimi", "kimi"), "blackboard", 4, "v3_n3_k1", "V3 full-harness N=3 K=1: Kimi x3 (0.00b)"),
+    ConditionSpec("V3_N3_K1_GGG", 1, 3, ("glm", "glm", "glm"), "blackboard", 4, "v3_n3_k1", "V3 full-harness N=3 K=1: GLM x3 (0.00b)"),
+    ConditionSpec("V3_N3_K2_DDK", 2, 3, ("deepseek", "deepseek", "kimi"), "blackboard", 4, "v3_n3_k2", "V3 full-harness N=3 K=2: D+D+K (0.92b)"),
+    ConditionSpec("V3_N3_K2_KKG", 2, 3, ("kimi", "kimi", "glm"), "blackboard", 4, "v3_n3_k2", "V3 full-harness N=3 K=2: K+K+G (0.92b)"),
+    ConditionSpec("V3_N3_K2_GGD", 2, 3, ("glm", "glm", "deepseek"), "blackboard", 4, "v3_n3_k2", "V3 full-harness N=3 K=2: G+G+D (0.92b)"),
+    ConditionSpec("V3_N3_K3_DKG", 3, 3, ("deepseek", "kimi", "glm"), "blackboard", 4, "v3_n3_k3", "V3 full-harness N=3 K=3: D+K+G (1.58b)"),
+]
+
+V3_N6_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec("V3_N6_K1_D6", 1, 6, ("deepseek",) * 6, "blackboard", 4, "v3_n6_k1", "V3 full-harness N=6 K=1: DeepSeek x6"),
+    ConditionSpec("V3_N6_K1_K6", 1, 6, ("kimi",) * 6, "blackboard", 4, "v3_n6_k1", "V3 full-harness N=6 K=1: Kimi x6"),
+    ConditionSpec("V3_N6_K1_G6", 1, 6, ("glm",) * 6, "blackboard", 4, "v3_n6_k1", "V3 full-harness N=6 K=1: GLM x6"),
+    ConditionSpec("V3_N6_K3_DKG2", 3, 6, ("deepseek", "kimi", "glm") * 2, "blackboard", 4, "v3_n6_k3", "V3 full-harness N=6 K=3: 2D+2K+2G"),
+]
+
+V3_N12_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec("V3_N12_K1_D12", 1, 12, ("deepseek",) * 12, "blackboard", 4, "v3_n12_k1", "V3 full-harness N=12 K=1: DeepSeek x12"),
+    ConditionSpec("V3_N12_K1_K12", 1, 12, ("kimi",) * 12, "blackboard", 4, "v3_n12_k1", "V3 full-harness N=12 K=1: Kimi x12"),
+    ConditionSpec("V3_N12_K1_G12", 1, 12, ("glm",) * 12, "blackboard", 4, "v3_n12_k1", "V3 full-harness N=12 K=1: GLM x12"),
+    ConditionSpec("V3_N12_K3_DKG4", 3, 12, ("deepseek", "kimi", "glm") * 4, "blackboard", 4, "v3_n12_k3", "V3 full-harness N=12 K=3: 4D+4K+4G"),
+]
+
+V3_N18_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec("V3_N18_K1_D18", 1, 18, ("deepseek",) * 18, "blackboard", 4, "v3_n18_k1", "V3 full-harness N=18 K=1: DeepSeek x18"),
+    ConditionSpec("V3_N18_K1_K18", 1, 18, ("kimi",) * 18, "blackboard", 4, "v3_n18_k1", "V3 full-harness N=18 K=1: Kimi x18"),
+    ConditionSpec("V3_N18_K1_G18", 1, 18, ("glm",) * 18, "blackboard", 4, "v3_n18_k1", "V3 full-harness N=18 K=1: GLM x18"),
+    ConditionSpec("V3_N18_K3_DKG6", 3, 18, ("deepseek", "kimi", "glm") * 6, "blackboard", 4, "v3_n18_k3", "V3 full-harness N=18 K=3: 6D+6K+6G"),
+]
+
+V3_SCALE_CONDITIONS: list[ConditionSpec] = list(V3_N6_CONDITIONS) + list(V3_N12_CONDITIONS)
+
+ALL_CONDITIONS: list[ConditionSpec] = (
+    list(SWARM_N4_CONDITIONS)
+    + list(SWARM_N16_CONDITIONS)
+    + list(SEQUENTIAL_ABLATION_CONDITIONS)
+    + list(V3_N3_CONDITIONS)
+    + list(V3_N6_CONDITIONS)
+    + list(V3_N12_CONDITIONS)
+    + list(V3_N18_CONDITIONS)
+)
 CONDITIONS_BY_ID: dict[str, ConditionSpec] = {c.condition_id: c for c in ALL_CONDITIONS}
 SWARM_N4_IDS: list[str] = [c.condition_id for c in SWARM_N4_CONDITIONS]
 SWARM_N4_FREE_CONDITIONS: list[ConditionSpec] = [c for c in SWARM_N4_CONDITIONS if c.mode == "blackboard"]
 SWARM_N4_FREE_IDS: list[str] = [c.condition_id for c in SWARM_N4_FREE_CONDITIONS]
 SWARM_N16_IDS: list[str] = [c.condition_id for c in SWARM_N16_CONDITIONS]
+V3_N3_IDS: list[str] = [c.condition_id for c in V3_N3_CONDITIONS]
+V3_N6_IDS: list[str] = [c.condition_id for c in V3_N6_CONDITIONS]
+V3_N12_IDS: list[str] = [c.condition_id for c in V3_N12_CONDITIONS]
+V3_N18_IDS: list[str] = [c.condition_id for c in V3_N18_CONDITIONS]
+V3_SCALE_IDS: list[str] = [c.condition_id for c in V3_SCALE_CONDITIONS]

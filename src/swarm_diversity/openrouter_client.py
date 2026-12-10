@@ -77,11 +77,13 @@ class OpenRouterClient:
             "kimi": asyncio.Semaphore(min(max_concurrency, 40)),
             "nemotron": asyncio.Semaphore(min(max_concurrency, 48)),
         }
-        # Smooth dispatch stagger + cross-VM shared 429 cooldown eliminates multi-VM thundering-herd bursts
+        # Smooth dispatch stagger + non-blocking local/tmpfs 429 cooldown (zero synchronous FUSE I/O on event loop!)
         self._stagger_s: dict[str, float] = {"glm": 0.45, "deepseek": 0.15, "kimi": 0.10, "nemotron": 0.05}
         self._dispatch_locks: dict[str, asyncio.Lock] = {k: asyncio.Lock() for k in self._stagger_s}
         self._last_dispatch: dict[str, float] = {k: 0.0 for k in self._stagger_s}
-        self._rl_dir = Path("/cursor/stores/user/swarmhetero_shards")
+        self._local_rl_until: dict[str, float] = {}
+        self._rl_dir = Path("/tmp/swarm_rl_state")
+        self._rl_dir.mkdir(parents=True, exist_ok=True)
         self._max_usd = max_usd
         self._spent_usd = 0.0
         self._total_calls = 0
@@ -95,22 +97,24 @@ class OpenRouterClient:
         self._max_total_s = max(float(timeout_s), 1080.0)
 
     def _shared_cooldown_remaining(self, model_key: str) -> float:
+        now = time.time()
+        rem = max(0.0, self._local_rl_until.get(model_key, 0.0) - now)
         p = self._rl_dir / f".rl_until_{model_key}"
         try:
             if p.exists():
                 until = float(p.read_text(encoding="utf-8").strip())
-                return max(0.0, min(until - time.time(), 30.0))
+                rem = max(rem, until - now)
         except Exception:
             pass
-        return 0.0
+        return min(rem, 30.0)
 
     def _broadcast_cooldown(self, model_key: str, wait_s: float) -> None:
-        if not self._rl_dir.exists():
-            return
+        until = time.time() + min(wait_s, 25.0)
+        self._local_rl_until[model_key] = max(self._local_rl_until.get(model_key, 0.0), until)
         p = self._rl_dir / f".rl_until_{model_key}"
         tmp = self._rl_dir / f".rl_until_{model_key}.{os.getpid()}.tmp"
         try:
-            tmp.write_text(f"{time.time() + min(wait_s, 25.0):.3f}", encoding="utf-8")
+            tmp.write_text(f"{until:.3f}", encoding="utf-8")
             os.replace(tmp, p)
         except Exception:
             try:

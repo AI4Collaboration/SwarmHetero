@@ -80,7 +80,8 @@
 ## 3. Quick Reproduction
 
 ```bash
-uv venv .venv && uv pip install --python .venv/bin/python -e .
+uv venv .venv && uv pip install --python .venv/bin/python -e .              # ultra-light core (~180 MB, <4s)
+# uv pip install --python .venv/bin/python -e ".[algotune]"                 # optional: only to run AlgoTune-55 locally
 .venv/bin/python tests/test_v2_suite.py                # 5/5 suites: harness, balance, evaluators, stats
 .venv/bin/python scripts/merge_v3_shards.py            # verifies V3 Full-Harness coverage
 .venv/bin/python scripts/verify_links_and_integrity.py # verifies all links, figures & zero V1 residue

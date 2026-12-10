@@ -4,35 +4,33 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swarm-hetero"
-version = "0.2.0"
-description = "SwarmHetero: Self-Organizing Heterogeneous Swarming (K=1->2->3->4, N=4->16) across ADRS Systems, AlphaEvolve Maths, AlgoTune-55, and ALE-Bench-25 at uniform reasoning=high"
+version = "0.3.0"
+description = "SwarmHetero: Self-Organizing Heterogeneous Swarming (K=1->3, N=3->18, Iso-Budget N x R) across ADRS, AlphaEvolve, AlgoTune-55, and ALE-Bench-25"
 readme = "README.md"
 requires-python = ">=3.10"
+# Ultra-light core (~180 MB, installs in <4s via uv): covers ADRS, AlphaEvolve, ALE-Bench, and all analysis/plotting
 dependencies = [
     "numpy",
     "scipy",
-    "numba",
-    "cython",
+    "httpx",
+    "matplotlib",
     "networkx",
+    "pandas",
+]
+
+[project.optional-dependencies]
+# Heavy numerical/optimization solvers needed ONLY when executing AlgoTune-55 locally
+algotune = [
+    "cython",
+    "numba",
     "scikit-learn",
     "cvxpy",
     "ecos",
     "highspy",
     "ortools<9.12.0",
     "python-sat",
-    "sympy",
-    "h5py",
-    "pyarrow",
-    "huggingface-hub",
-    "pyyaml",
-    "httpx",
-    "pydantic",
-    "matplotlib",
-    "pandas",
-    "seaborn",
-    "tqdm",
-    "psutil",
 ]
+all = ["swarm-hetero[algotune]"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

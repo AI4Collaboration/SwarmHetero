@@ -1,0 +1,393 @@
+"""Universal OpenAI-compatible async client with AIMD throttling, reasoning/stream fallback, and full auto-retry."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import re
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from swarm_diversity.config import DEFAULT_KEY_FILE, MODELS, ModelSpec
+
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+_RE_RETRY_AFTER = re.compile(r"retry\s+after\s+(\d+(?:\.\d+)?)\s*s", flags=re.I)
+
+
+@dataclass
+class LLMResponse:
+    model_short_id: str
+    openrouter_id: str
+    content: str
+    reasoning: str
+    finish_reason: str
+    prompt_tokens: int
+    completion_tokens: int
+    reasoning_tokens: int
+    estimated_usd: float
+    latency_s: float
+    provider: str
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class BudgetExceededError(RuntimeError):
+    pass
+
+
+class FatalAuthError(RuntimeError):
+    """Raised on HTTP 401/403 so runners fail fast without writing zero-score records."""
+
+
+def resolve_chat_completions_url(base_url: str | None = None) -> str:
+    raw = (base_url or os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
+    if raw.endswith("/chat/completions"):
+        return raw
+    return f"{raw}/chat/completions" if re.search(r"/v\d+$", raw) else f"{raw}/v1/chat/completions"
+
+
+def resolve_models_url(chat_url: str) -> str:
+    return (chat_url[: -len("/chat/completions")] if chat_url.endswith("/chat/completions") else chat_url.rstrip("/")) + "/models"
+
+
+def is_local_endpoint(url: str) -> bool:
+    low = url.lower()
+    return any(h in low for h in ("//localhost", "//127.0.0.1", "//0.0.0.0", "//[::1]"))
+
+
+def resolve_model_id(short_id: str) -> str:
+    raw = os.environ.get("SWARM_MODELS_JSON", "").strip()
+    if raw:
+        try:
+            m = json.loads(raw)
+            if isinstance(m, dict) and str(m.get(short_id, "")).strip():
+                return str(m[short_id]).strip()
+        except json.JSONDecodeError:
+            pass
+    return os.environ.get(f"SWARM_MODEL_{short_id.upper()}", "").strip() or MODELS[short_id].openrouter_id
+
+
+def load_api_key(chat_url: str | None = None) -> str:
+    for k in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        if os.environ.get(k, "").strip():
+            return os.environ[k].strip()
+    for k in ("OPENAI_API_KEY_FILE", "OPENROUTER_API_KEY_FILE"):
+        p = Path(os.environ.get(k, "").strip())
+        if str(p) and p.is_file():
+            return p.read_text(encoding="utf-8").strip()
+    for p in (Path.home() / ".config/openrouter/key", DEFAULT_KEY_FILE):
+        if p.exists():
+            return p.read_text(encoding="utf-8").strip()
+    if is_local_endpoint(chat_url or resolve_chat_completions_url()):
+        return "EMPTY"
+    raise RuntimeError("API key not found. Set OPENAI_API_KEY (or OPENROUTER_API_KEY) and optional OPENAI_BASE_URL.")
+
+
+class _AdaptiveLimiter:
+    """AIMD concurrency controller: halves on 429, ramps +1 after 4 consecutive 200 OKs."""
+
+    def __init__(self, max_limit: int, min_limit: int = 2) -> None:
+        self.max_limit = max(1, int(max_limit))
+        self.min_limit = max(1, min(int(min_limit), self.max_limit))
+        self.current_limit = self.max_limit
+        self._in_flight = 0
+        self._ok_streak = 0
+        self._cond = asyncio.Condition()
+
+    async def acquire(self) -> None:
+        async with self._cond:
+            while self._in_flight >= self.current_limit:
+                await self._cond.wait()
+            self._in_flight += 1
+
+    async def release(self) -> None:
+        async with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._cond.notify_all()
+
+    async def on_success(self) -> None:
+        async with self._cond:
+            if self.current_limit < self.max_limit:
+                self._ok_streak += 1
+                if self._ok_streak >= 4:
+                    self._ok_streak = 0
+                    self.current_limit = min(self.max_limit, self.current_limit + 1)
+                    self._cond.notify_all()
+
+    async def on_rate_limit(self) -> None:
+        async with self._cond:
+            self._ok_streak = 0
+            self.current_limit = max(self.min_limit, self.current_limit // 2)
+
+
+class OpenRouterClient:
+    """Universal OpenAI-compatible async client with AIMD concurrency and full auto-retry."""
+
+    def __init__(
+        self,
+        max_concurrency: int | None = None,
+        max_usd: float = 1200.0,
+        timeout_s: float = 1200.0,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        self.chat_url = resolve_chat_completions_url(base_url)
+        self.is_openrouter = "openrouter.ai" in self.chat_url.lower()
+        self._api_key = (api_key or load_api_key(self.chat_url)).strip()
+        eff = max(1, int(max_concurrency if max_concurrency is not None else os.environ.get("SWARM_MAX_CONCURRENCY", "96")))
+        self.max_concurrency = eff
+        self._global_limiter = _AdaptiveLimiter(eff, min_limit=min(4, eff))
+
+        unlimited = (not self.is_openrouter) or os.environ.get("SWARM_UNLIMITED_CONCURRENCY", "0") == "1"
+        per_m = os.environ.get("SWARM_PER_MODEL_CONCURRENCY", "").strip()
+        or_caps = {"glm": 12, "deepseek": 36, "kimi": 48, "nemotron": 64}
+        self._model_limiters: dict[str, _AdaptiveLimiter] = {}
+        for m in MODELS:
+            em = os.environ.get(f"SWARM_CONCURRENCY_{m.upper()}", "").strip()
+            cap = min(eff, max(1, int(em))) if em.isdigit() else (min(eff, max(1, int(per_m))) if per_m.isdigit() else (eff if unlimited else min(eff, or_caps.get(m, eff))))
+            self._model_limiters[m] = _AdaptiveLimiter(cap, min_limit=min(2, cap))
+
+        self._stagger_s = ({"glm": 0.40, "deepseek": 0.10, "kimi": 0.08, "nemotron": 0.05} if (self.is_openrouter and not unlimited) else {})
+        self._dispatch_locks = {k: asyncio.Lock() for k in MODELS}
+        self._last_dispatch: dict[str, float] = {}
+        self._rl_until: dict[str, float] = {}
+        self._rl_ts: dict[str, float] = {}
+        self._rl_dir = Path("/tmp/swarm_rl_state")
+        self._rl_dir.mkdir(parents=True, exist_ok=True)
+        self._strip_reasoning: set[str] = set()
+        self._strip_stream_opts = False
+        self._disable_stream = os.environ.get("SWARM_DISABLE_STREAMING", "0") == "1"
+        self._max_usd, self._spent_usd, self._total_calls, self._rl_waits, self._err_retries = float(max_usd), 0.0, 0, 0, 0
+        self._max_total_s = max(float(timeout_s), 1200.0)
+        self._lock = asyncio.Lock()
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=25.0, read=240.0, write=45.0, pool=60.0),
+            limits=httpx.Limits(max_connections=max(eff * 2, 64), max_keepalive_connections=max(eff, 32), keepalive_expiry=90.0),
+        )
+
+    def _headers(self) -> dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if self._api_key and self._api_key.upper() != "EMPTY":
+            h["Authorization"] = f"Bearer {self._api_key}"
+        if self.is_openrouter:
+            h["X-Title"] = "swarm-hetero-v1"
+        return h
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "calls": self._total_calls, "usd": round(self._spent_usd, 3),
+            "rl_429": self._rl_waits, "retries": self._err_retries,
+            "active_limit": self._global_limiter.current_limit,
+        }
+
+    async def preflight_check(self) -> None:
+        try:
+            r = await self._client.get(resolve_models_url(self.chat_url), headers=self._headers(), timeout=15.0)
+            if r.status_code in (401, 403):
+                raise FatalAuthError(f"Preflight auth failed (HTTP {r.status_code}): {r.text[:200]}")
+        except FatalAuthError:
+            raise
+        except Exception:
+            return
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    def _cooldown(self, m: str, set_wait: float | None = None) -> float:
+        p = self._rl_dir / f".rl_until_{m}"
+        now = time.time()
+        if set_wait is not None:
+            until = now + min(set_wait, 25.0)
+            self._rl_until[m] = max(self._rl_until.get(m, 0.0), until)
+            try:
+                tmp = p.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_text(f"{until:.3f}", encoding="utf-8")
+                os.replace(tmp, p)
+            except Exception:
+                pass
+            return 0.0
+        if now - self._rl_ts.get(m, 0.0) >= 0.5:
+            self._rl_ts[m] = now
+            try:
+                if p.exists():
+                    self._rl_until[m] = max(self._rl_until.get(m, 0.0), float(p.read_text(encoding="utf-8").strip()))
+            except Exception:
+                pass
+        return min(max(0.0, self._rl_until.get(m, 0.0) - now), 30.0)
+
+    def _retry_after(self, resp: httpx.Response, body: str, attempt: int) -> float:
+        for h in ("retry-after", "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+            v = (resp.headers.get(h) or "").strip().rstrip("sS")
+            if v.replace(".", "", 1).isdigit():
+                return min(float(v), 45.0)
+        m = _RE_RETRY_AFTER.search(body)
+        return min(float(m.group(1)), 45.0) if m else min(1.5 * (1.45 ** attempt), 35.0)
+
+    def _reasoning_cfg(self, spec: ModelSpec, override: dict | None, model_id: str) -> dict | None:
+        if model_id in self._strip_reasoning:
+            return None
+        eff = os.environ.get("SWARM_REASONING_EFFORT", "").strip().lower()
+        if eff in ("off", "none", "false", "0"):
+            return None
+        if eff in ("low", "medium", "high"):
+            return {"effort": eff}
+        return dict(override) if override is not None else (dict(spec.reasoning) if spec.reasoning else None)
+
+    async def _send_once(self, payload: dict[str, Any], use_stream: bool, t0: float) -> tuple[int, httpx.Response, str, str, str, str, dict[str, Any], str]:
+        if use_stream:
+            async with self._client.stream("POST", self.chat_url, json=payload, headers=self._headers()) as resp:
+                if resp.status_code != 200:
+                    return resp.status_code, resp, (await resp.aread()).decode("utf-8", errors="ignore"), "", "", "", {}, ""
+                c_parts, r_parts, finish, provider, usage, serr = [], [], "", "", {}, ""
+                async for line in resp.aiter_lines():
+                    if time.perf_counter() - t0 > self._max_total_s:
+                        raise httpx.ReadTimeout(f"Exceeded max stream duration {self._max_total_s:.0f}s")
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        ch = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if ch.get("error"):
+                        serr = str(ch["error"])[:240]
+                        break
+                    provider = str(ch.get("provider") or provider)
+                    usage = ch.get("usage") or usage
+                    for item in ch.get("choices") or ():
+                        finish = str(item.get("finish_reason") or finish)
+                        d = item.get("delta") or {}
+                        if d.get("content"):
+                            c_parts.append(d["content"])
+                        if d.get("reasoning") or d.get("reasoning_content"):
+                            r_parts.append(d.get("reasoning") or d.get("reasoning_content"))
+                return 200, resp, serr, "".join(c_parts), "".join(r_parts), finish, usage, provider
+        resp = await self._client.post(self.chat_url, json=payload, headers=self._headers())
+        if resp.status_code != 200:
+            return resp.status_code, resp, resp.text, "", "", "", {}, ""
+        data = resp.json()
+        ch0 = (data.get("choices") or [{}])[0]
+        msg = ch0.get("message") or {}
+        return 200, resp, "", str(msg.get("content") or ""), str(msg.get("reasoning") or msg.get("reasoning_content") or ""), str(ch0.get("finish_reason") or ""), data.get("usage") or {}, str(data.get("provider") or "")
+
+    async def complete(
+        self,
+        model_short_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = None,
+        max_retries: int = 8,
+        reasoning_override: dict | None = None,
+        max_tokens_override: int | None = None,
+    ) -> LLMResponse:
+        spec = MODELS[model_short_id]
+        model_id = resolve_model_id(model_short_id)
+        async with self._lock:
+            if self._spent_usd >= self._max_usd:
+                raise BudgetExceededError(f"Budget cap reached: ${self._spent_usd:.2f} >= ${self._max_usd:.2f}")
+
+        mlim = self._model_limiters.get(spec.short_id, self._global_limiter)
+        err_n, rl_n, max_err, last_err = 0, 0, max(int(max_retries), 8), ""
+        use_stream = not self._disable_stream
+
+        while err_n < max_err and rl_n < 32:
+            payload: dict[str, Any] = {
+                "model": model_id,
+                "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                "max_tokens": spec.max_tokens if max_tokens_override is None else max_tokens_override,
+                "temperature": spec.temperature if temperature is None else temperature,
+                "stream": use_stream,
+            }
+            if use_stream and not self._strip_stream_opts and not self.is_openrouter:
+                payload["stream_options"] = {"include_usage": True}
+            rcfg = self._reasoning_cfg(spec, reasoning_override, model_id)
+            if rcfg is not None:
+                payload["reasoning"] = rcfg
+
+            t0 = time.perf_counter()
+            try:
+                cd = self._cooldown(spec.short_id)
+                if cd > 0.05:
+                    await asyncio.sleep(cd + random.uniform(0.1, 0.8))
+                stag = self._stagger_s.get(spec.short_id, 0.0)
+                if stag > 0.0:
+                    async with self._dispatch_locks[spec.short_id]:
+                        gap = stag - (time.perf_counter() - self._last_dispatch.get(spec.short_id, 0.0))
+                        if gap > 0:
+                            await asyncio.sleep(gap)
+                        self._last_dispatch[spec.short_id] = time.perf_counter()
+
+                await self._global_limiter.acquire()
+                try:
+                    await mlim.acquire()
+                    try:
+                        t0 = time.perf_counter()
+                        status, resp, body, content, reasoning, finish, usage, provider = await self._send_once(payload, use_stream, t0)
+                    finally:
+                        await mlim.release()
+                finally:
+                    await self._global_limiter.release()
+
+                if status in (401, 403):
+                    raise FatalAuthError(f"HTTP {status} at {self.chat_url}: {body[:240]}")
+                if status == 429 or (status == 200 and body and ("429" in body or "rate limit" in body.lower())):
+                    last_err, rl_n, self._rl_waits = f"HTTP 429: {body[:240]}", rl_n + 1, self._rl_waits + 1
+                    await self._global_limiter.on_rate_limit()
+                    await mlim.on_rate_limit()
+                    w = self._retry_after(resp, body, rl_n) if status == 429 else 3.0
+                    self._cooldown(spec.short_id, w + 0.5)
+                    await asyncio.sleep(w + random.uniform(0.4, 2.5))
+                    continue
+                if status == 400:
+                    low = body.lower()
+                    if "stream_options" in payload and "stream_options" in low:
+                        self._strip_stream_opts = True; err_n += 1; continue
+                    if "reasoning" in payload and any(k in low for k in ("reasoning", "extra", "unknown", "unrecognized")):
+                        self._strip_reasoning.add(model_id); err_n += 1; continue
+                    if "stream" in low and use_stream:
+                        use_stream = False; self._disable_stream = True; err_n += 1; continue
+                    return LLMResponse(spec.short_id, model_id, "", "", "http_error", 0, 0, 0, 0.0, time.perf_counter() - t0, "", f"HTTP 400: {body[:300]}")
+                if status in (408, 409, 500, 502, 503, 504) or (520 <= status <= 529) or (status == 200 and body):
+                    last_err, err_n, self._err_retries = f"HTTP {status}: {body[:240]}", err_n + 1, self._err_retries + 1
+                    await asyncio.sleep(min(1.5 * (2 ** min(err_n, 5)), 45.0) + random.uniform(0.2, 2.0))
+                    continue
+                if status != 200:
+                    return LLMResponse(spec.short_id, model_id, "", "", "http_error", 0, 0, 0, 0.0, time.perf_counter() - t0, "", f"HTTP {status}: {body[:300]}")
+
+                ptok, ctok = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+                rtok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                usd = (ptok * spec.input_usd_per_m + ctok * spec.output_usd_per_m) / 1e6
+                async with self._lock:
+                    self._spent_usd += usd
+                    self._total_calls += 1
+
+                if err_n + 1 < max_err and ((not content.strip() and finish != "length") or (max(0, ctok - rtok) >= 800 and len(content) < 600 and "```" not in content)):
+                    last_err, err_n, self._err_retries = f"Empty/truncated content (finish={finish}); retrying", err_n + 1, self._err_retries + 1
+                    await asyncio.sleep(min(1.5 * err_n, 12.0))
+                    continue
+
+                await self._global_limiter.on_success()
+                await mlim.on_success()
+                return LLMResponse(spec.short_id, model_id, content, reasoning, finish, ptok, ctok, rtok, usd, time.perf_counter() - t0, provider)
+            except FatalAuthError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError, KeyError, ValueError) as exc:
+                last_err, err_n, self._err_retries = f"{type(exc).__name__}: {exc}", err_n + 1, self._err_retries + 1
+                if isinstance(exc, httpx.TimeoutException) and (time.perf_counter() - t0) > 600.0 and err_n >= 3:
+                    break
+                await asyncio.sleep(min(1.5 * (2 ** min(err_n, 5)), 35.0) + random.uniform(0.2, 2.0))
+
+        return LLMResponse(spec.short_id, model_id, "", "", "error", 0, 0, 0, 0.0, 0.0, "", last_err)
+
+
+OpenAICompatibleClient = OpenRouterClient

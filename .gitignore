@@ -14,6 +14,9 @@ dist/
 *.key
 results/cache/
 results/build_tmp/
+results/shards/
+results/v3_shards/
+results/v3_iso_shards/
 results/*/runs.jsonl
 results/*/pilot.log
 results/*/*.log

@@ -1,0 +1,9 @@
+{
+  "name": "SwarmHetero v1.0",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "user": "ubuntu",
+  "install": "bash scripts/setup_env.sh"
+}

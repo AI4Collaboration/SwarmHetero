@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swarm-hetero"
-version = "0.3.0"
-description = "SwarmHetero: Self-Organizing Heterogeneous Swarming (K=1->3, N=3->18, Iso-Budget N x R) across ADRS, AlphaEvolve, AlgoTune-55, and ALE-Bench-25"
+version = "1.0.0"
+description = "SwarmHetero v1.0: Self-Organizing Heterogeneous Swarming (K=1->3, N=3->18, Iso-Budget N x R = 48) across ADRS, AlphaEvolve, AlgoTune-55, and ALE-Bench-25"
 readme = "README.md"
 requires-python = ">=3.10"
 # Ultra-light core (~180 MB, installs in <4s via uv): covers ADRS, AlphaEvolve, ALE-Bench, and all analysis/plotting

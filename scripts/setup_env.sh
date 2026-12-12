@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent environment bootstrap for SwarmHetero v1.0
-# Default: ultra-light core (~180 MB, <4s via uv). Set INSTALL_ALGOTUNE=1 to also install AlgoTune solvers.
+# Install the core by default. Opt in to large numerical dependencies for live AlgoTune runs.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -21,4 +20,6 @@ else
   uv pip install --python .venv/bin/python -e .
 fi
 
-.venv/bin/python tests/test_suite.py
+# Offline checks only. The legacy integration suite provisions external datasets.
+.venv/bin/python scripts/run.py --verify
+.venv/bin/python -m unittest discover -s tests

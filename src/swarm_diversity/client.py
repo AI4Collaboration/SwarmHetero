@@ -38,6 +38,7 @@ class LLMResponse:
     error: str = ""
     reasoning_effort: str | None = None
     usage_estimated: bool = False
+    cached_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -173,6 +174,8 @@ class OpenRouterClient:
         self._reserved = 0.0
         self._in_progress = 0
         self._tokens = 0
+        self._prompt_tokens = 0
+        self._cached_tokens = 0
         self._unknown_usage = 0
         self._abort: RuntimeError | None = None
         self._api_key = (api_key or load_api_key(self.chat_url)).strip()
@@ -201,9 +204,15 @@ class OpenRouterClient:
         self._max_usd, self._spent_usd, self._total_calls, self._rl_waits, self._err_retries = float(max_usd), 0.0, 0, 0, 0
         self._max_total_s = float(timeout_s)
         self._budget = asyncio.Condition()
+        try:
+            import h2  # noqa: F401
+            use_h2 = True
+        except ImportError:
+            use_h2 = False
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=25.0, read=240.0, write=45.0, pool=60.0),
-            limits=httpx.Limits(max_connections=max(eff * 2, 64), max_keepalive_connections=max(eff, 32), keepalive_expiry=90.0),
+            http2=use_h2,
+            timeout=httpx.Timeout(connect=20.0, read=180.0, write=45.0, pool=60.0),
+            limits=httpx.Limits(max_connections=max(eff * 2, 64), max_keepalive_connections=max(eff, 32), keepalive_expiry=120.0),
         )
 
     def _headers(self) -> dict[str, str]:
@@ -215,10 +224,11 @@ class OpenRouterClient:
         return h
 
     def stats(self) -> dict[str, Any]:
+        hit_pct = round(100.0 * self._cached_tokens / self._prompt_tokens, 1) if self._prompt_tokens > 0 else 0.0
         return {
             "attempts": self._attempts, "calls": self._total_calls, "usd": round(self._spent_usd, 6),
-            "reported_tokens": self._tokens, "unknown_usage": self._unknown_usage,
-            "rl_429": self._rl_waits, "retries": self._err_retries,
+            "reported_tokens": self._tokens, "cached_tokens": self._cached_tokens, "cache_hit_pct": hit_pct,
+            "unknown_usage": self._unknown_usage, "rl_429": self._rl_waits, "retries": self._err_retries,
             "active_limit": self._global_limiter.current_limit,
         }
 
@@ -352,11 +362,14 @@ class OpenRouterClient:
             )
             status, _, body, _, _, _, usage, _ = result
             pt, ct = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+            cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or usage.get("cached_tokens") or 0)
             estimated = pt <= 0 or ct <= 0
             if 400 <= status < 500:
                 charge = 0.0
             elif not estimated:
                 self._tokens += pt + ct
+                self._prompt_tokens += pt
+                self._cached_tokens += min(cached, pt)
                 charge = (pt * spec.input_usd_per_m + ct * spec.output_usd_per_m) / 1e6
             else:
                 self._unknown_usage += 1
@@ -449,6 +462,7 @@ class OpenRouterClient:
 
                 ptok, ctok = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
                 rtok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                cached_tok = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or usage.get("cached_tokens") or 0)
                 # Chat-only contributions are valid. Do not retry based on size,
                 # formatting or verifier outcome: it changes the sampling budget.
                 if not content.strip() and finish != "length":
@@ -463,7 +477,7 @@ class OpenRouterClient:
                 await mlim.on_success()
                 return LLMResponse(spec.short_id, model_id, content, reasoning, finish, ptok, ctok, rtok,
                                    usd, latency, provider, reasoning_effort=(rcfg or {}).get("effort"),
-                                   usage_estimated=estimated)
+                                   usage_estimated=estimated, cached_tokens=min(cached_tok, ptok))
             except (asyncio.TimeoutError, httpx.TransportError, KeyError, ValueError) as exc:
                 last_err, err_n, self._err_retries = f"{type(exc).__name__}: {exc}", err_n + 1, self._err_retries + 1
                 if err_n >= max_err or (isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException))

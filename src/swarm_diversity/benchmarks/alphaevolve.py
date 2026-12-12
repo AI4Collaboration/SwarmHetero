@@ -9,11 +9,15 @@ import sys
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from swarm_diversity.fork_eval import DiskEvalCache, ForkWorkerPool
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
     candidate_env,
     run_subprocess_pgrp,
 )
+
+_AE_POOL = ForkWorkerPool(max_total_servers=16)
+_AE_CACHE = DiskEvalCache("alphaevolve")
 
 ALPHAEVOLVE_16_TASKS: list[str] = [
     "ae_circle_packing_square", "ae_circle_packing_rectangle", "ae_heilbronn_triangle", "ae_heilbronn_convex",
@@ -88,26 +92,29 @@ class AEEvalResult:
         return asdict(self)
 
 
-_WORKER = r'''
-import inspect, json, math, sys, time, warnings
+_AE_ENGINE = r'''
+import inspect, math, time, warnings
 import numpy as np
 from numpy.polynomial import hermite as nph
 from scipy.spatial import ConvexHull
 from scipy.spatial.distance import pdist
 warnings.filterwarnings("ignore")
-pl = json.loads(sys.stdin.read())
-tn, code, dn, on, ev_s = pl["task_name"], pl["code"], int(pl["dev_n"]), int(pl["ood_n"]), bool(pl["eval_sealed"])
-t_all = time.perf_counter()
-def fail(m): print(json.dumps({"valid": False, "dev_score": 0.0, "ood_score": 0.0, "dev_elapsed_s": time.perf_counter()-t_all, "error": str(m)[:300]})); sys.exit(0)
-ns = {"np": np, "numpy": np, "math": math, "time": time}
-try:
-    exec(code, ns); fn = ns["construct"]
-except Exception as e:
-    fail(f"ExecError: {type(e).__name__}: {e}")
-def run_fn(n, seed):
-    k = len(inspect.signature(fn).parameters)
-    return fn(n, seed) if k >= 2 else (fn(n) if k == 1 else fn())
-def verify(tn, out, n):
+
+_TRIPLE_IDX = {}
+_HEX_BA = np.arange(6, dtype=np.float64) * (math.pi / 3.0)
+_HEX_TH = np.radians(np.linspace(0.0, 60.0, 121))[:, None] + np.arange(3, dtype=np.float64)[None, :] * (math.pi / 3.0)
+_HEX_NORM_T = np.stack([np.cos(_HEX_TH), np.sin(_HEX_TH)], axis=-1).reshape(-1, 2).T.copy()
+
+def _triple_indices(n):
+    pair = _TRIPLE_IDX.get(n)
+    if pair is None:
+        tri = [(i, j, k) for i in range(n) for j in range(i + 1, n) for k in range(j + 1, n)]
+        arr = np.asarray(tri, dtype=np.intp)
+        pair = (arr[:, 0], arr[:, 1], arr[:, 2])
+        _TRIPLE_IDX[n] = pair
+    return pair
+
+def _verify(tn, out, n):
     if tn == "ae_circle_packing_square":
         a = np.asarray(out, float)
         if a.shape != (n, 3) or not np.all(np.isfinite(a)) or np.any(a[:,2] < -1e-9): raise ValueError("Bad shape/r")
@@ -135,7 +142,8 @@ def verify(tn, out, n):
         else:
             denom = float(ConvexHull(p).volume)
             if denom <= 1e-12: raise ValueError("Degenerate hull")
-        ma = min(0.5*abs((x[j]-x[i])*(y[k]-y[i])-(x[k]-x[i])*(y[j]-y[i])) for i in range(n) for j in range(i+1,n) for k in range(j+1,n))
+        ii, jj, kk = _triple_indices(n)
+        ma = float(np.min(0.5 * np.abs((x[jj] - x[ii]) * (y[kk] - y[ii]) - (x[kk] - x[ii]) * (y[jj] - y[ii]))))
         return float(ma / denom)
     if tn == "ae_erdos_minimum_overlap":
         h = np.asarray(out, float).reshape(-1)
@@ -158,24 +166,32 @@ def verify(tn, out, n):
     if tn == "ae_hexagon_packing":
         a = np.asarray(out, float)
         if a.shape != (n, 3) or not np.all(np.isfinite(a)): raise ValueError("Bad hex")
-        ba = np.arange(6)*(math.pi/3.0)
-        hs = [np.stack([cx+np.cos(ba+math.radians(dg)), cy+np.sin(ba+math.radians(dg))], axis=1) for cx, cy, dg in a]
-        def ov(h1, h2):
-            for h in (h1, h2):
-                for k in range(3):
-                    e = h[(k+1)%6]-h[k]; nm = np.array([-e[1], e[0]]); nm /= max(float(np.linalg.norm(nm)), 1e-12)
-                    p1, p2 = h1@nm, h2@nm
-                    if float(p1.max()) <= float(p2.min())+1e-7 or float(p2.max()) <= float(p1.min())+1e-7: return False
-            return True
-        for i in range(n):
-            for j in range(i+1, n):
-                if float(np.hypot(a[i,0]-a[j,0], a[i,1]-a[j,1])) < 2.0-1e-7 and ov(hs[i], hs[j]): raise ValueError("Hex overlap")
-        av, bestR = np.vstack(hs), float("inf")
-        for deg in np.linspace(0.0, 60.0, 121):
-            th = math.radians(deg)
-            p0, p1, p2 = [av @ np.array([math.cos(th+k*math.pi/3), math.sin(th+k*math.pi/3)]) for k in range(3)]
-            A = max((p0.max()-p0.min())/2, (p1.max()-p1.min())/2, (p2.max()-p2.min())/2, (p0.max()+p2.max()-p1.min())/3, (p1.max()-p0.min()-p2.min())/3)
-            bestR = min(bestR, float(A) * 2.0 / math.sqrt(3.0))
+        ang = _HEX_BA[None, :] + np.radians(a[:, 2:3])
+        hs = np.stack([a[:, 0:1] + np.cos(ang), a[:, 1:2] + np.sin(ang)], axis=-1)
+        # Precompute 3 edge unit normals per hexagon for SAT overlap check.
+        e = hs[:, 1:4, :] - hs[:, 0:3, :]
+        nms = np.stack([-e[:, :, 1], e[:, :, 0]], axis=-1)
+        nms /= np.maximum(np.linalg.norm(nms, axis=-1, keepdims=True), 1e-12)
+        dx = a[:, 0:1] - a[None, :, 0]
+        dy = a[:, 1:2] - a[None, :, 1]
+        close_i, close_j = np.where(np.triu(dx * dx + dy * dy < (2.0 - 1e-7) ** 2, k=1))
+        for i, j in zip(close_i.tolist(), close_j.tolist()):
+            h1, h2 = hs[i], hs[j]
+            axes = np.vstack((nms[i], nms[j])).T
+            p1, p2 = h1 @ axes, h2 @ axes
+            if not np.any((p1.max(axis=0) <= p2.min(axis=0) + 1e-7) | (p2.max(axis=0) <= p1.min(axis=0) + 1e-7)):
+                raise ValueError("Hex overlap")
+        av = hs.reshape(-1, 2)
+        proj = (av @ _HEX_NORM_T).reshape(-1, 121, 3)
+        pmax, pmin = proj.max(axis=0), proj.min(axis=0)
+        A = np.maximum.reduce([
+            (pmax[:, 0] - pmin[:, 0]) * 0.5,
+            (pmax[:, 1] - pmin[:, 1]) * 0.5,
+            (pmax[:, 2] - pmin[:, 2]) * 0.5,
+            (pmax[:, 0] + pmax[:, 2] - pmin[:, 1]) / 3.0,
+            (pmax[:, 1] - pmin[:, 0] - pmin[:, 2]) / 3.0,
+        ])
+        bestR = float(A.min()) * (2.0 / math.sqrt(3.0))
         return float(10.0 / max(bestR, 1e-9))
     if tn in ("ae_max_min_ratio_2d", "ae_max_min_ratio_3d"):
         dim = 2 if tn.endswith("2d") else 3; p = np.asarray(out, float)
@@ -186,7 +202,10 @@ def verify(tn, out, n):
     if tn == "ae_sums_and_differences":
         u = sorted({int(x) for x in out})
         if len(u) < 2 or u[0] < 0 or 0 not in u or u[-1] > n: raise ValueError("Bad U")
-        return float(max(0.0, 1.0 + math.log(len({a-b for a in u for b in u})/len({a+b for a in u for b in u}))/math.log(2.0*u[-1]+1.0)))
+        ua = np.asarray(u, dtype=np.int64)
+        n_diff = int(np.unique(ua[:, None] - ua[None, :]).size)
+        n_sum = int(np.unique(ua[:, None] + ua[None, :]).size)
+        return float(max(0.0, 1.0 + math.log(n_diff / n_sum) / math.log(2.0 * u[-1] + 1.0)))
     if tn == "ae_uncertainty_hermite":
         cs = [float(x) for x in out]
         if len(cs) != n or not all(math.isfinite(x) for x in cs) or cs[-1] <= 1e-12: raise ValueError("Bad coeffs")
@@ -206,6 +225,18 @@ def verify(tn, out, n):
     if tn == "ae_cap_set_f3_6":
         a = np.asarray(out, np.int64)
         if a.ndim != 2 or a.shape[1] != n or len(a) < 1 or np.any((a < 0) | (a > 2)): raise ValueError("Bad cap set")
+        m = len(a)
+        if n <= 12:
+            pw = 3 ** np.arange(n, dtype=np.int64)
+            codes = a @ pw
+            if np.unique(codes).size != m: raise ValueError("Duplicates")
+            if m >= 3:
+                present = np.zeros(3 ** n, dtype=np.bool_)
+                present[codes] = True
+                iu, ju = np.triu_indices(m, k=1)
+                third = (-(a[iu] + a[ju])) % 3
+                if bool(present[third @ pw].any()): raise ValueError("3-AP violation")
+            return float(m)
         rows = [tuple(int(x) for x in r) for r in a]; rs = set(rows)
         if len(rs) != len(rows): raise ValueError("Duplicates")
         for i in range(len(rows)):
@@ -213,23 +244,50 @@ def verify(tn, out, n):
                 if tuple((-(rows[i][k]+rows[j][k]))%3 for k in range(n)) in rs: raise ValueError("3-AP violation")
         return float(len(rows))
     if tn == "ae_extremal_girth5":
-        adj, edges = [set() for _ in range(n)], set()
+        masks, edges = [0] * n, set()
         for e in out:
             u, v = int(e[0]), int(e[1])
             if u == v or not (0 <= u < n and 0 <= v < n): raise ValueError("Bad edge")
             if u > v: u, v = v, u
-            if (u, v) not in edges: edges.add((u, v)); adj[u].add(v); adj[v].add(u)
+            if (u, v) not in edges:
+                edges.add((u, v))
+                masks[u] |= 1 << v
+                masks[v] |= 1 << u
+        for u, v in edges:
+            if masks[u] & masks[v]: raise ValueError("C3")
         for u in range(n):
-            if any(adj[u] & adj[v] for v in adj[u]): raise ValueError("C3")
-            if any(len(adj[u] & adj[v]) >= 2 for v in range(u+1, n)): raise ValueError("C4")
+            mu = masks[u]
+            if not mu: continue
+            for v in range(u + 1, n):
+                if (mu & masks[v]).bit_count() >= 2: raise ValueError("C4")
         return float(len(edges))
     raise ValueError(f"Unknown task {tn}")
-try:
-    t0 = time.perf_counter(); dev_sc = verify(tn, run_fn(dn, 42), dn); dt = time.perf_counter() - t0
-    ood_sc = verify(tn, run_fn(on, 2026), on) if ev_s else 0.0
-    print(json.dumps({"valid": True, "dev_score": dev_sc, "ood_score": ood_sc, "dev_elapsed_s": dt, "error": ""}))
-except Exception as exc:
-    fail(f"{type(exc).__name__}: {exc}")
+
+def init_server(args):
+    return {}
+
+def handle_request(pl, ctx):
+    tn, code, dn, on, ev_s = pl["task_name"], pl["code"], int(pl["dev_n"]), int(pl["ood_n"]), bool(pl["eval_sealed"])
+    t_all = time.perf_counter()
+    ns = {"np": np, "numpy": np, "math": math, "time": time}
+    try:
+        exec(code, ns); fn = ns["construct"]
+    except Exception as e:
+        return {"valid": False, "dev_score": 0.0, "ood_score": 0.0, "dev_elapsed_s": time.perf_counter()-t_all, "error": f"ExecError: {type(e).__name__}: {e}"[:300]}
+    k = len(inspect.signature(fn).parameters)
+    def run_fn(n, seed):
+        return fn(n, seed) if k >= 2 else (fn(n) if k == 1 else fn())
+    try:
+        t0 = time.perf_counter(); dev_sc = _verify(tn, run_fn(dn, 42), dn); dt = time.perf_counter() - t0
+        ood_sc = _verify(tn, run_fn(on, 2026), on) if ev_s else 0.0
+        return {"valid": True, "dev_score": dev_sc, "ood_score": ood_sc, "dev_elapsed_s": dt, "error": ""}
+    except Exception as exc:
+        return {"valid": False, "dev_score": 0.0, "ood_score": 0.0, "dev_elapsed_s": time.perf_counter()-t_all, "error": f"{type(exc).__name__}: {exc}"[:300]}
+'''
+
+_WORKER = _AE_ENGINE + r'''
+import json, sys
+print(json.dumps(handle_request(json.loads(sys.stdin.read()), {})))
 '''
 
 
@@ -239,21 +297,37 @@ def evaluate_alphaevolve(task_name: str, code: str, eval_sealed: bool = False, t
     except SyntaxError as exc:
         return AEEvalResult(False, 0.0, error=f"SyntaxError: {exc}")
     sp = AE_SPECS[task_name]
+    ckey = f"v2:{task_name}:{sp.dev_n}:{sp.ood_n}:{int(eval_sealed)}:{code}"
+    if (cached := _AE_CACHE.get(ckey)) is not None:
+        return AEEvalResult(bool(cached.get("valid")), float(cached.get("dev_score", 0.0)),
+                            float(cached.get("ood_score", 0.0)), float(cached.get("dev_elapsed_s", 0.0)),
+                            str(cached.get("error", "")))
     eff_t = timeout_s * (2.0 if eval_sealed else 1.0)
-    to, rc, out, err = run_subprocess_pgrp(
-        [sys.executable, "-c", _WORKER],
-        input_text=json.dumps({"task_name": task_name, "code": code, "dev_n": sp.dev_n, "ood_n": sp.ood_n, "eval_sealed": eval_sealed}),
-        timeout=eff_t, env=candidate_env(),
-    )
-    if to:
-        return AEEvalResult(False, 0.0, error=f"Timeout (>{eff_t:.0f}s)")
-    if rc != 0 or not out.strip():
-        return AEEvalResult(False, 0.0, error=f"Subprocess failed (rc={rc}): {err[-220:]}")
-    try:
-        d = json.loads(out.strip().splitlines()[-1])
-        return AEEvalResult(bool(d.get("valid")), float(d.get("dev_score", 0.0)), float(d.get("ood_score", 0.0)), float(d.get("dev_elapsed_s", 0.0)), str(d.get("error", "")))
-    except Exception as exc:
-        return AEEvalResult(False, 0.0, error=f"JSON parse error: {exc}")
+    payload = {"task_name": task_name, "code": code, "dev_n": sp.dev_n, "ood_n": sp.ood_n, "eval_sealed": eval_sealed}
+    if ForkWorkerPool.enabled():
+        resp = _AE_POOL.evaluate(("alphaevolve",), _AE_ENGINE, {}, payload, timeout=eff_t)
+        if resp.get("timeout"):
+            return AEEvalResult(False, 0.0, error=f"Timeout (>{eff_t:.0f}s)")
+        if not resp.get("ok"):
+            return AEEvalResult(False, 0.0, error=str(resp.get("error", "Worker failed"))[-220:])
+        d = resp["result"]
+    else:
+        to, rc, out, err = run_subprocess_pgrp(
+            [sys.executable, "-c", _WORKER],
+            input_text=json.dumps(payload),
+            timeout=eff_t, env=candidate_env(),
+        )
+        if to:
+            return AEEvalResult(False, 0.0, error=f"Timeout (>{eff_t:.0f}s)")
+        if rc != 0 or not out.strip():
+            return AEEvalResult(False, 0.0, error=f"Subprocess failed (rc={rc}): {err[-220:]}")
+        try:
+            d = json.loads(out.strip().splitlines()[-1])
+        except Exception as exc:
+            return AEEvalResult(False, 0.0, error=f"JSON parse error: {exc}")
+    _AE_CACHE.put(ckey, d)
+    return AEEvalResult(bool(d.get("valid")), float(d.get("dev_score", 0.0)), float(d.get("ood_score", 0.0)),
+                        float(d.get("dev_elapsed_s", 0.0)), str(d.get("error", "")))
 
 
 def AlphaEvolveAdapter(task_name: str, eval_sem: asyncio.Semaphore | None = None) -> OpenEndedAdapter:

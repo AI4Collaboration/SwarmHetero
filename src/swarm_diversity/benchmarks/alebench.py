@@ -28,6 +28,7 @@ import numpy as np
 
 from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ConditionSpec
+from swarm_diversity.fork_eval import fast_temp_dir
 from swarm_diversity.swarm import candidate_env, eval_unique_async, extract_cpp_features, parse_swarm_metadata
 
 CACHE_DIR = Path("/tmp/bmk_cache/ale_bench")
@@ -85,6 +86,11 @@ class RelativeResultsTable:
     relative_score_type: str
     relative_max_score: int
     absolute_scores: list[list[int]]
+    _abs_arr: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _orig_best: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _orig_rl: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _orig_totals: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _orig_ok: bool = field(default=False, init=False, repr=False, compare=False)
 
     @classmethod
     def from_csv(cls, path: Path, rtype: str, rmax: int) -> "RelativeResultsTable":
@@ -96,25 +102,122 @@ class RelativeResultsTable:
                     cols[j].append(int(v))
         return cls(rtype, rmax, cols)
 
+    def _ensure_precomputed(self) -> np.ndarray:
+        if self._abs_arr is None:
+            arr = np.asarray(self.absolute_scores, dtype=np.int64)
+            self._abs_arr = arr
+            rtype, rmax = self.relative_score_type, int(self.relative_max_score)
+            if arr.size and rtype in ("max", "min"):
+                if rtype == "max":
+                    best = np.maximum(arr.max(axis=1), 0)
+                    max_val = int(best.max())
+                else:
+                    big = 1 << 62
+                    braw = np.where(arr > 0, arr, big).min(axis=1)
+                    best = np.where(braw < big, braw, 0)
+                    max_val = int(best.max())
+                if max_val * rmax < (1 << 62):
+                    pos = (arr > 0) & (best[:, None] > 0)
+                    if rtype == "max":
+                        denom = np.where(best > 0, best, 1)[:, None]
+                        num = np.where(pos, arr, 0) * rmax
+                    else:
+                        denom = np.where(pos, arr, 1)
+                        num = np.where(pos, best[:, None], 0) * rmax
+                    q, rem = np.divmod(num, denom)
+                    rl = np.where(pos, q + ((rem << 1) >= denom), 0)
+                    self._orig_best = best
+                    self._orig_rl = rl
+                    self._orig_totals = rl.sum(axis=0)
+                    self._orig_ok = True
+        return self._abs_arr
+
     def recalculate_relative_score(self, new_scores: list[int]) -> tuple[int, list[int], list[int]]:
-        n_u = len(self.absolute_scores[0])
-        totals, new_rel, rtype, rmax = [0] * n_u, [], self.relative_score_type, self.relative_max_score
-        for ns, ex in zip(new_scores, self.absolute_scores):
-            cs = [*ex, -1 if ns < 0 else ns]
-            if rtype in ("max", "min"):
-                val = [s for s in cs if (s >= 0 if rtype == "max" else s > 0)]
-                best = (max(val) if rtype == "max" else min(val)) if val else 0
-                rl = [0 if (u <= 0 or best <= 0) else ((rmax * u // best + (1 if (rmax * u % best) * 2 >= best else 0)) if rtype == "max" else (rmax * best // u + (1 if (rmax * best % u) * 2 >= u else 0))) for u in cs]
+        rtype, rmax = self.relative_score_type, int(self.relative_max_score)
+        arr = self._ensure_precomputed()
+        if arr.size == 0:
+            return 0, [], [0]
+        ns = np.asarray([-1 if s < 0 else int(s) for s in new_scores], dtype=np.int64)
+        if rtype in ("max", "min") and self._orig_ok:
+            orig_best = self._orig_best
+            assert orig_best is not None and self._orig_rl is not None and self._orig_totals is not None
+            if rtype == "max":
+                new_best = np.maximum(orig_best, np.maximum(ns, 0))
             else:
-                cnt, n_sub, nl, rmap = Counter(s for s in cs if s >= 0), len(cs), 0, {}
-                for s in sorted(cnt, reverse=(rtype == "rank_max")):
-                    rmap[s] = round(rmax * (1.0 - (nl + (cnt[s] - 1) / 2.0) / n_sub)); nl += cnt[s]
-                rl = [rmap[u] if u >= 0 else 0 for u in cs]
-            new_rel.append(rl[-1])
+                ns_pos = ns > 0
+                new_best = np.where(ns_pos & ((orig_best == 0) | (ns < orig_best)), ns, orig_best)
+            max_prod_val = max(int(new_best.max()), int(ns.max()))
+            if max_prod_val * rmax < (1 << 62):
+                pos_c = (ns > 0) & (new_best > 0)
+                if rtype == "max":
+                    denom_c = np.where(new_best > 0, new_best, 1)
+                    num_c = np.where(pos_c, ns, 0) * rmax
+                else:
+                    denom_c = np.where(pos_c, ns, 1)
+                    num_c = np.where(pos_c, new_best, 0) * rmax
+                qc, rc = np.divmod(num_c, denom_c)
+                new_rel_arr = np.where(pos_c, qc + ((rc << 1) >= denom_c), 0)
+                changed = np.flatnonzero(new_best != orig_best)
+                if changed.size == 0:
+                    totals = self._orig_totals
+                else:
+                    sub = arr[changed]
+                    nb = new_best[changed]
+                    pos_s = (sub > 0) & (nb[:, None] > 0)
+                    if rtype == "max":
+                        denom_s = np.where(nb > 0, nb, 1)[:, None]
+                        num_s = np.where(pos_s, sub, 0) * rmax
+                    else:
+                        denom_s = np.where(pos_s, sub, 1)
+                        num_s = np.where(pos_s, nb[:, None], 0) * rmax
+                    qs, rs = np.divmod(num_s, denom_s)
+                    rl_sub = np.where(pos_s, qs + ((rs << 1) >= denom_s), 0)
+                    totals = self._orig_totals + (rl_sub - self._orig_rl[changed]).sum(axis=0)
+                ov = int(new_rel_arr.sum())
+                all_s = np.sort(np.append(totals, ov))[::-1].tolist()
+                return ov, new_rel_arr.tolist(), all_s
+        elif rtype in ("rank_max", "rank_min"):
+            cs = np.concatenate((arr, ns[:, None]), axis=1)
+            n_cases, n_sub = cs.shape
+            rl = np.zeros_like(cs)
+            inv_n = 1.0 / n_sub
+            for idx in range(n_cases):
+                row = cs[idx]
+                valid_mask = row >= 0
+                if not np.any(valid_mask):
+                    continue
+                v = row[valid_mask]
+                s_asc = np.sort(v)
+                left = np.searchsorted(s_asc, v, side="left")
+                right = np.searchsorted(s_asc, v, side="right")
+                nl = (len(s_asc) - right) if rtype == "rank_max" else left
+                cnt = right - left
+                rl[idx, valid_mask] = np.rint(rmax * (1.0 - (nl + (cnt - 1) * 0.5) * inv_n)).astype(np.int64)
+            new_rel = rl[:, -1].tolist()
+            totals = rl[:, :-1].sum(axis=0)
+            ov = int(rl[:, -1].sum())
+            all_s = np.sort(np.append(totals, ov))[::-1].tolist()
+            return ov, new_rel, all_s
+
+        # Arbitrary-precision fallback for >62-bit products.
+        n_u = len(self.absolute_scores[0])
+        totals_py, new_rel_py = [0] * n_u, []
+        for ns_v, ex in zip(new_scores, self.absolute_scores):
+            cs_row = [*ex, -1 if ns_v < 0 else ns_v]
+            if rtype in ("max", "min"):
+                val = [s for s in cs_row if (s >= 0 if rtype == "max" else s > 0)]
+                best_v = (max(val) if rtype == "max" else min(val)) if val else 0
+                rl_row = [0 if (u <= 0 or best_v <= 0) else ((rmax * u // best_v + (1 if (rmax * u % best_v) * 2 >= best_v else 0)) if rtype == "max" else (rmax * best_v // u + (1 if (rmax * best_v % u) * 2 >= u else 0))) for u in cs_row]
+            else:
+                cnt_c, n_sub_py, nl_py, rmap = Counter(s for s in cs_row if s >= 0), len(cs_row), 0, {}
+                for s in sorted(cnt_c, reverse=(rtype == "rank_max")):
+                    rmap[s] = round(rmax * (1.0 - (nl_py + (cnt_c[s] - 1) / 2.0) / n_sub_py)); nl_py += cnt_c[s]
+                rl_row = [rmap[u] if u >= 0 else 0 for u in cs_row]
+            new_rel_py.append(rl_row[-1])
             for u in range(n_u):
-                totals[u] += rl[u]
-        ov = sum(new_rel)
-        return ov, new_rel, sorted([*totals, ov], reverse=True)
+                totals_py[u] += rl_row[u]
+        ov_py = sum(new_rel_py)
+        return ov_py, new_rel_py, sorted([*totals_py, ov_py], reverse=True)
 
 
 @dataclass
@@ -310,7 +413,7 @@ def _run_case_pinned(prob: ALEProblem, sol_bin: Path, idx: int, in_f: Path) -> C
                 except OSError: pass
 
         if prob.problem_type == "batch":
-            with tempfile.NamedTemporaryFile(mode="wb", suffix=".out", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(mode="wb", suffix=".out", dir=fast_temp_dir("swarm_ale"), delete=False) as tmp:
                 op = Path(tmp.name)
             try:
                 with open(in_f, "rb") as fin, open(op, "wb") as fout:
@@ -337,20 +440,23 @@ def _run_case_pinned(prob: ALEProblem, sol_bin: Path, idx: int, in_f: Path) -> C
 
 
 class ALEEvaluator:
-    def __init__(self, prob: ALEProblem, n_cores: int = 4) -> None:
+    def __init__(self, prob: ALEProblem, n_cores: int | None = None) -> None:
         if not set(_CORES).issubset(_AVAILABLE):
             raise ValueError(f"ALE_CORES must be a subset of {_AVAILABLE}")
         for directory in (PUB_CACHE_DIR, PRIV_CACHE_DIR, BIN_CACHE_DIR):
             directory.mkdir(parents=True, exist_ok=True)
         self.prob = prob
-        self.n_cores = max(1, min(n_cores, len(_CORES)))
+        self.n_cores = max(1, min(len(_CORES) if n_cores is None else n_cores, len(_CORES)))
 
     def _compile_cached(self, code: str) -> tuple[Path | None, str]:
         h = hashlib.sha256(code.encode("utf-8")).hexdigest()[:24]
         cb = BIN_CACHE_DIR / f"sol_{h}"
+        eb = BIN_CACHE_DIR / f"sol_{h}.err"
         if cb.exists() and cb.stat().st_size > 1024:
             return cb, ""
-        with tempfile.TemporaryDirectory(prefix=f"ale_{h[:8]}_") as td:
+        if eb.is_file():
+            return None, eb.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix=f"ale_{h[:8]}_", dir=fast_temp_dir("swarm_ale_cc")) as td:
             src = Path(td) / "sol.cpp"; src.write_text(code, encoding="utf-8")
             tmp = BIN_CACHE_DIR / f"sol_{h}.{Path(td).name}.tmp"
             try:
@@ -358,7 +464,15 @@ class ALEEvaluator:
             except subprocess.TimeoutExpired:
                 tmp.unlink(missing_ok=True); return None, "Compile timeout (>30s)"
             if r.returncode != 0:
-                tmp.unlink(missing_ok=True); return None, (r.stderr or r.stdout)[-400:].strip()
+                tmp.unlink(missing_ok=True)
+                msg = (r.stderr or r.stdout)[-400:].strip()
+                try:
+                    tmp_e = BIN_CACHE_DIR / f"sol_{h}.{Path(td).name}.err"
+                    tmp_e.write_text(msg, encoding="utf-8")
+                    os.replace(tmp_e, eb)
+                except OSError:
+                    pass
+                return None, msg
             os.replace(tmp, cb)
             return cb, ""
 
@@ -379,15 +493,26 @@ class ALEEvaluator:
             return ALEEvalResult(False, False, 0, len(files), 0, 0.0, 0.0, 0.0, cerr, private_rank=lr if private else None, private_performance=self.prob.rank_perf.get_performance(lr) if private else None)
         # Keep a bounded window: one private evaluation must not queue hundreds
         # of cases ahead of the public checks needed for the next LLM round.
+        # On strict private contests (allow_non_ac_private=False), any non-AC
+        # already forces overall_score=0 and last rank, so stop remaining batches.
         cases = []
+        strict_priv = private and not self.prob.allow_non_ac_private
         for start in range(0, len(files), self.n_cores):
             batch = [_CASE_POOL.submit(_run_case_pinned, self.prob, sb, i, files[i])
                      for i in range(start, min(start + self.n_cores, len(files)))]
-            cases.extend(f.result() for f in batch)
+            batch_res = [f.result() for f in batch]
+            cases.extend(batch_res)
+            if strict_priv and any(not c.ac for c in batch_res):
+                break
         acs = [c for c in cases if c.ac]
         sc_list = [c.score for c in acs]
         if private:
-            rk, prk, ov = self.prob.standings.get_rank_and_score([c.score for c in cases], [c.ac for c in cases], self.prob.allow_non_ac_private)
+            all_ac = len(acs) == len(files)
+            if strict_priv and not all_ac:
+                rk = self.prob.standings.srl[-1][1]
+                prk, ov = float(rk), 0
+            else:
+                rk, prk, ov = self.prob.standings.get_rank_and_score([c.score for c in cases], [c.ac for c in cases], self.prob.allow_non_ac_private)
             perf = self.prob.rank_perf.get_performance(prk)
             hpct = max(0.0, min(100.0, 100.0 * (1.0 - (rk - 1) / max(self.prob.standings.n_humans - 1, 1))))
             nt1 = float(ov / max(self.prob.standings.top1_score, 1)) if ov > 0 else 0.0
@@ -395,7 +520,7 @@ class ALEEvaluator:
             if len(sc_list) >= 10:
                 arr = np.asarray(sc_list, float); med = float(np.median(arr))
                 p10 = float(med / max(float(np.quantile(arr, 0.90)), 1e-9)) if self.prob.score_type == "minimize" else float(float(np.quantile(arr, 0.10)) / max(med, 1e-9))
-            res = ALEEvalResult(True, len(acs) == len(cases), len(acs), len(cases), ov, float(np.mean(sc_list)) if sc_list else 0.0, float(np.mean([c.elapsed_s for c in cases])), float(np.max([c.elapsed_s for c in cases])), private_rank=rk, private_performance=perf, private_human_pct=hpct, private_norm_top1=nt1, private_p10_ratio=p10)
+            res = ALEEvalResult(True, all_ac, len(acs), len(files), ov, float(np.mean(sc_list)) if sc_list else 0.0, float(np.mean([c.elapsed_s for c in cases])), float(np.max([c.elapsed_s for c in cases])), private_rank=rk, private_performance=perf, private_human_pct=hpct, private_norm_top1=nt1, private_p10_ratio=p10)
         else:
             all_ac = len(acs) == len(cases)
             ov = 0 if (not self.prob.allow_non_ac_public and not all_ac) else sum(sc_list)
@@ -425,7 +550,7 @@ class ALEBenchAdapter:
 
     def __init__(self, prob: ALEProblem, eval_sem: asyncio.Semaphore | None = None) -> None:
         self.prob = prob
-        self.ev = ALEEvaluator(prob, n_cores=4)
+        self.ev = ALEEvaluator(prob, n_cores=len(_CORES))
         self.eval_sem = eval_sem
         self.higher_is_better = prob.score_type != "minimize"
 
@@ -456,26 +581,40 @@ class ALEBenchAdapter:
                 return await asyncio.to_thread(fn)
         return await asyncio.to_thread(fn)
 
+    def _build_step(self, round_idx: int, a: int, mid: str, r: LLMResponse, code: str, res: ALEEvalResult) -> dict[str, Any]:
+        meta = parse_swarm_metadata(r.content, has_code=bool(code))
+        err = r.error or res.compile_error or next((f"{c.verdict}: {c.message}" for c in res.cases if not c.ac), "")
+        return {
+            "round_idx": round_idx, "agent_idx": a, "model_short_id": mid, "action": meta.action,
+            "parent_agents": meta.parent_agents, "raw_parents": meta.raw_parents, "board_note": meta.board_note,
+            "code": code, "compiled": res.compiled, "pub_all_ac": res.all_ac, "pub_ac_count": res.ac_count,
+            "pub_n_cases": res.n_cases, "pub_overall_score": res.overall_score, "pub_mean_ac_score": res.mean_ac_score,
+            "pub_mean_elapsed_s": res.mean_elapsed_s, "pub_max_elapsed_s": res.max_elapsed_s,
+            "pub_has_ac": bool(res.compiled and res.ac_count > 0), "error": err[:260],
+            "summary_line": f"AC={res.ac_count}/{res.n_cases}, max_t={res.max_elapsed_s*1000:.0f}ms ({self.prob.score_type})",
+            "estimated_usd": r.estimated_usd, "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
+            "reasoning_tokens": r.reasoning_tokens, "cached_tokens": r.cached_tokens,
+            "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
+        }
+
+    async def eval_one(self, round_idx: int, agent_idx: int, mid: str, r: LLMResponse, inflight: dict[Any, asyncio.Task]) -> dict[str, Any]:
+        code = extract_cpp_code(r.content) if ("```" in (r.content or "") or "#include" in (r.content or "")) else ""
+        if not code.strip():
+            res = ALEEvalResult(False, False, 0, len(self.prob.pub_case_files), 0, 0.0, 0.0, 0.0, "No code (coordinate_only)")
+        else:
+            task = inflight.get(code)
+            if task is None:
+                task = asyncio.create_task(self._run(lambda c=code: self.ev.evaluate_public(c)))
+                inflight[code] = task
+            res = await task
+        return self._build_step(round_idx, agent_idx, mid, r, code, res)
+
     async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
         codes = [extract_cpp_code(r.content) if ("```" in (r.content or "") or "#include" in (r.content or "")) else "" for r in resps]
         empty_res = ALEEvalResult(False, False, 0, len(self.prob.pub_case_files), 0, 0.0, 0.0, 0.0, "No code (coordinate_only)")
         evals = await eval_unique_async(codes, lambda c: self._run(lambda c=c: self.ev.evaluate_public(c)) if c.strip() else asyncio.sleep(0, result=empty_res))
-        steps = []
-        for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals)):
-            meta = parse_swarm_metadata(r.content, has_code=bool(code))
-            err = r.error or res.compile_error or next((f"{c.verdict}: {c.message}" for c in res.cases if not c.ac), "")
-            steps.append({
-                "round_idx": round_idx, "agent_idx": a, "model_short_id": mid, "action": meta.action,
-                "parent_agents": meta.parent_agents, "raw_parents": meta.raw_parents, "board_note": meta.board_note,
-                "code": code, "compiled": res.compiled, "pub_all_ac": res.all_ac, "pub_ac_count": res.ac_count,
-                "pub_n_cases": res.n_cases, "pub_overall_score": res.overall_score, "pub_mean_ac_score": res.mean_ac_score,
-                "pub_mean_elapsed_s": res.mean_elapsed_s, "pub_max_elapsed_s": res.max_elapsed_s,
-                "pub_has_ac": bool(res.compiled and res.ac_count > 0), "error": err[:260],
-                "summary_line": f"AC={res.ac_count}/{res.n_cases}, max_t={res.max_elapsed_s*1000:.0f}ms ({self.prob.score_type})",
-                "estimated_usd": r.estimated_usd, "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
-                "reasoning_tokens": r.reasoning_tokens, "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
-            })
-        return steps
+        return [self._build_step(round_idx, a, mid, r, code, res)
+                for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals))]
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         p = self.prob

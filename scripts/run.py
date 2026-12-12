@@ -96,18 +96,60 @@ class Evaluators:
         return AlgoTuneAdapter(task, lock, self.dev_cache, cpu_core=core)
 
 
-async def run_batch(p: Plan, client, evaluators, args, protocol):
-    bm = p.study.benchmark
-    # Interleave tasks so a large block of conditions does not contend on
-    # just one core. Each worker pulls from the same iterator on this loop.
-    jobs = iter(sorted(p.pending, key=lambda tc: p.study.conditions.index(tc[1])))
-    widths = [CONDITIONS_BY_ID[c].swarm_size for c in p.study.conditions]
-    workers = min(len(p.pending), args.run_workers, max(1, math.ceil(args.concurrency / max(widths))))
+async def run_all_plans(plans: list[Plan], client, evaluators, args, protocol):
+    """Run all pending jobs across all studies in one interleaved LPT work pool.
+
+    Eliminates per-study straggler drain tails, overlaps heterogeneous benchmarks
+    (fast local evals with heavy C++/AlgoTune evals), and pre-warms task datasets
+    in parallel before dispatching LLM turns.
+    """
+    active_plans = [p for p in plans if p.pending]
+    if not active_plans:
+        return
+
+    # Pre-warm static datasets/problem files across pending benchmarks in parallel.
+    # Uses evaluators.adapter() directly so unit-test mocks stay respected.
+    prewarm_pairs = sorted({
+        (p.study.benchmark, t)
+        for p in active_plans
+        if p.study.benchmark in ("adrs", "alebench")
+        for t, _ in p.pending
+    })
+    if prewarm_pairs:
+        await asyncio.gather(*(evaluators.adapter(bm, t) for bm, t in prewarm_pairs))
+
+    # Interleave across studies and conditions, scheduling deepest runs first (LPT).
+    per_plan_queues = []
+    for p in active_plans:
+        cond_idx = {c: i for i, c in enumerate(p.study.conditions)}
+        ordered = sorted(
+            p.pending,
+            key=lambda tc: (-CONDITIONS_BY_ID[tc[1]].rounds * CONDITIONS_BY_ID[tc[1]].swarm_size, cond_idx[tc[1]], tc[0]),
+        )
+        per_plan_queues.append([(p, t, c) for t, c in ordered])
+    interleaved: list[tuple[Plan, str, str]] = []
+    max_len = max(len(q) for q in per_plan_queues)
+    for i in range(max_len):
+        for q in per_plan_queues:
+            if i < len(q):
+                interleaved.append(q[i])
+
+    total_pending = len(interleaved)
+    jobs = iter(interleaved)
+    min_width = min(CONDITIONS_BY_ID[c].swarm_size for _, _, c in interleaved)
+    max_width = max(CONDITIONS_BY_ID[c].swarm_size for _, _, c in interleaved)
+    # Oversubscribe worker slots slightly relative to concurrency/width so runs in
+    # local CPU evaluation never leave LLM API slots idle (hard-gated by client limiters).
+    target = max(1, math.ceil(args.concurrency / max(min_width, 1)))
+    if max_width == min_width and args.concurrency > max_width:
+        target = math.ceil(args.concurrency * 1.25 / max_width)
+    workers = min(total_pending, args.run_workers, target)
     completed = 0
 
     async def worker():
         nonlocal completed
-        for task, cid in jobs:
+        for p, task, cid in jobs:
+            bm = p.study.benchmark
             cond = p.study.condition(task, cid)
             journal = RunJournal(p.directory, task, cond, protocol)
             adapter = await evaluators.adapter(bm, task)
@@ -122,7 +164,7 @@ async def run_batch(p: Plan, client, evaluators, args, protocol):
             record["repeat_id"] = args.repeat_id
             journal.finish(record)
             completed += 1
-            print(f"[{completed}/{len(p.pending)}] {task} {cid} | {client.stats()}", flush=True)
+            print(f"[{completed}/{total_pending}] {p.directory.name}:{task} {cid} | {client.stats()}", flush=True)
 
     active = [asyncio.create_task(worker()) for _ in range(workers)]
     try:
@@ -131,6 +173,10 @@ async def run_batch(p: Plan, client, evaluators, args, protocol):
         for job in active:
             job.cancel()
         await asyncio.gather(*active, return_exceptions=True)
+
+
+async def run_batch(p: Plan, client, evaluators, args, protocol):
+    await run_all_plans([p], client, evaluators, args, protocol)
 
 
 async def execute(plans: list[Plan], args, protocol):
@@ -147,9 +193,8 @@ async def execute(plans: list[Plan], args, protocol):
         if not args.skip_preflight and any(p.calls for p in plans):
             await client.preflight_check()
         evaluators = Evaluators(args)
+        await run_all_plans(plans, client, evaluators, args, protocol)
         for p in plans:
-            if p.pending:
-                await run_batch(p, client, evaluators, args, protocol)
             if (p.directory / ".records").is_dir():
                 consolidate(p.directory, p.study.task_key)
     finally:

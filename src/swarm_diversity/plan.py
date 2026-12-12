@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -15,6 +17,9 @@ from swarm_diversity.config import (
 )
 from swarm_diversity.progress import RunJournal, digest
 from swarm_diversity.swarm import count_transport_errors, iter_jsonl_records, write_deterministic_gz
+
+_PLAN_IDX_DIR = Path(os.environ.get("SWARM_PLAN_CACHE", "/tmp/bmk_cache/plan_idx"))
+_MEM_PLAN_CACHE: dict[tuple[str, int, int], list[dict]] = {}
 
 TASKS = {
     "adrs": ADRS_4_TASKS, "alphaevolve": ALPHAEVOLVE_16_TASKS,
@@ -191,6 +196,58 @@ class Plan:
     flagged: int
 
 
+def _cached_plan_rows(file_path: Path, task_key: str) -> list[dict]:
+    """Stat-validated index of `(condition_id, task, protocol, status)` for fast dry-runs."""
+    if not file_path.exists():
+        return []
+    st = file_path.stat()
+    resolved = str(file_path.resolve())
+    mkey = (resolved, st.st_mtime_ns, st.st_size)
+    if (hit := _MEM_PLAN_CACHE.get(mkey)) is not None:
+        return hit
+    use_disk = os.environ.get("SWARM_DISABLE_DISK_CACHE") != "1"
+    idx_file = None
+    if use_disk:
+        h = hashlib.sha256(f"plan_v1:{resolved}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:28]
+        idx_file = _PLAN_IDX_DIR / f"{h}.json"
+        if idx_file.is_file():
+            try:
+                rows = json.loads(idx_file.read_bytes())
+                _MEM_PLAN_CACHE[mkey] = rows
+                return rows
+            except Exception:
+                pass
+    rows = []
+    for r in iter_jsonl_records(file_path):
+        cid = r["condition_id"]
+        cond = CONDITIONS_BY_ID.get(cid)
+        rows.append({
+            "cid": cid,
+            "task_name": r.get("task_name"),
+            "problem_id": r.get("problem_id"),
+            "protocol": r.get("protocol"),
+            "status": run_status(r, cond) if cond else "complete",
+        })
+    _MEM_PLAN_CACHE[mkey] = rows
+    if idx_file is not None:
+        try:
+            idx_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=idx_file.parent, delete=False) as tf:
+                tmp = Path(tf.name)
+                tf.write(json.dumps(rows, separators=(",", ":")).encode("utf-8"))
+            os.replace(tmp, idx_file)
+        except OSError:
+            pass
+    return rows
+
+
+def _source_dirs(directory: Path) -> list[Path]:
+    directories = [directory, *sorted(directory.parent.glob(f"{directory.name}_c[0-9]*"))]
+    if directory.name == "v3_openended_n18":
+        directories.extend(directory.parent / f"v3_{bm}_n18" for bm in ("adrs", "alphaevolve"))
+    return directories
+
+
 def plan(study: Study, directory: Path, protocol: str, *, archive: bool = False, repair: bool = False) -> Plan:
     keys = [(t, c) for t in study.tasks for c in study.conditions]
     wanted = set(keys)
@@ -200,17 +257,30 @@ def plan(study: Study, directory: Path, protocol: str, *, archive: bool = False,
     if archive and directory != RESULTS_DIR / study.name:
         locations.append(RESULTS_DIR / study.name)
     for location in locations:
-        for record in sources(location):
-            cid = record["condition_id"]
-            key = record[study.task_key], cid
-            if location == directory and record.get("protocol") not in (None, protocol):
-                raise ValueError(f"Protocol changed in {directory}; choose another results directory")
-            if key in wanted:
-                status = run_status(record, CONDITIONS_BY_ID[cid])
-                if status == "complete":
-                    complete.add(key)
-                elif status == "flagged":
-                    flagged.add(key)
+        for src in _source_dirs(location):
+            for name in ("runs.jsonl.gz", "runs.jsonl"):
+                for row in _cached_plan_rows(src / name, study.task_key):
+                    cid, task, proto, status = row["cid"], row[study.task_key], row["protocol"], row["status"]
+                    if location == directory and proto not in (None, protocol):
+                        raise ValueError(f"Protocol changed in {directory}; choose another results directory")
+                    key = task, cid
+                    if key in wanted:
+                        if status == "complete":
+                            complete.add(key)
+                        elif status == "flagged":
+                            flagged.add(key)
+            for file in sorted((src / ".records").glob("*.json")):
+                record = json.loads(file.read_bytes())
+                cid = record["condition_id"]
+                key = record[study.task_key], cid
+                if location == directory and record.get("protocol") not in (None, protocol):
+                    raise ValueError(f"Protocol changed in {directory}; choose another results directory")
+                if key in wanted:
+                    status = run_status(record, CONDITIONS_BY_ID[cid])
+                    if status == "complete":
+                        complete.add(key)
+                    elif status == "flagged":
+                        flagged.add(key)
     flagged -= complete
     pending = [key for key in keys if key not in complete and (repair or key not in flagged)]
     remaining, saved = 0, 0

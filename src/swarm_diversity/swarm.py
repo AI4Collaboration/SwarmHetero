@@ -19,6 +19,7 @@ import tempfile
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, IO, Iterable, Protocol, Sequence
 
@@ -185,55 +186,97 @@ def shannon_entropy_bits(labels: Sequence[str]) -> float:
     return float(-sum((c / n) * math.log2(c / n) for c in Counter(labels).values() if c > 0))
 
 
-def extract_ast_features(code: str, cython_code: str = "") -> Counter[str]:
-    feats: Counter[str] = Counter()
+_AST_NODE_KEYS: dict[type, str] = {}
+_AST_EDGE_KEYS: dict[tuple[type, type], str] = {}
+_LOG_TF_LUT = [1.0 + math.log(max(i, 1)) for i in range(512)]
+
+
+@lru_cache(maxsize=4096)
+def _extract_ast_cached(code: str, cython_code: str) -> dict[str, int]:
+    feats: dict[str, int] = {}
     if code.strip():
         try:
-            for node in ast.walk(ast.parse(code)):
-                nt = type(node).__name__
-                feats[f"NODE:{nt}"] += 1
-                if isinstance(node, ast.Import):
+            tree = ast.parse(code)
+            node_keys = _AST_NODE_KEYS
+            edge_keys = _AST_EDGE_KEYS
+            iter_children = ast.iter_child_nodes
+            Import, ImportFrom, Call, Attribute, Name = ast.Import, ast.ImportFrom, ast.Call, ast.Attribute, ast.Name
+            stack = [tree]
+            while stack:
+                node = stack.pop()
+                nc = node.__class__
+                nk = node_keys.get(nc)
+                if nk is None:
+                    nk = f"NODE:{nc.__name__}"
+                    node_keys[nc] = nk
+                feats[nk] = feats.get(nk, 0) + 1
+                if nc is Import:
                     for a in node.names:
-                        feats[f"IMP:{a.name.split('.')[0]}"] += 3
-                elif isinstance(node, ast.ImportFrom):
+                        k = f"IMP:{a.name.split('.')[0]}"
+                        feats[k] = feats.get(k, 0) + 3
+                elif nc is ImportFrom:
                     mod = (node.module or "").split(".")[0]
                     if mod:
-                        feats[f"IMP:{mod}"] += 3
+                        k = f"IMP:{mod}"
+                        feats[k] = feats.get(k, 0) + 3
                     for a in node.names:
-                        feats[f"SYM:{mod}.{a.name}"] += 2
-                elif isinstance(node, ast.Call):
+                        k = f"SYM:{mod}.{a.name}"
+                        feats[k] = feats.get(k, 0) + 2
+                elif nc is Call:
                     fn = node.func
-                    if isinstance(fn, ast.Attribute):
-                        feats[f"CALL:.{fn.attr}"] += 2
-                    elif isinstance(fn, ast.Name):
-                        feats[f"CALL:{fn.id}"] += 2
-                elif isinstance(node, ast.Attribute):
-                    feats[f"ATTR:{node.attr}"] += 1
-                for ch in ast.iter_child_nodes(node):
-                    feats[f"EDGE:{nt}->{type(ch).__name__}"] += 1
+                    fc = fn.__class__
+                    if fc is Attribute:
+                        k = f"CALL:.{fn.attr}"
+                        feats[k] = feats.get(k, 0) + 2
+                    elif fc is Name:
+                        k = f"CALL:{fn.id}"
+                        feats[k] = feats.get(k, 0) + 2
+                elif nc is Attribute:
+                    k = f"ATTR:{node.attr}"
+                    feats[k] = feats.get(k, 0) + 1
+                for ch in iter_children(node):
+                    cc = ch.__class__
+                    ek = edge_keys.get((nc, cc))
+                    if ek is None:
+                        ek = f"EDGE:{nc.__name__}->{cc.__name__}"
+                        edge_keys[(nc, cc)] = ek
+                    feats[ek] = feats.get(ek, 0) + 1
+                    stack.append(ch)
         except SyntaxError:
             for t in _RE_IDENT.findall(code)[:300]:
-                feats[f"TOK:{t}"] += 1
+                k = f"TOK:{t}"
+                feats[k] = feats.get(k, 0) + 1
     if cython_code.strip():
-        feats["CYTHON:USED"] += 5
+        feats["CYTHON:USED"] = feats.get("CYTHON:USED", 0) + 5
         for kw, pat in _CY_KW_RES:
             if c := len(pat.findall(cython_code)):
-                feats[f"CYKW:{kw}"] += c * 2
+                k = f"CYKW:{kw}"
+                feats[k] = feats.get(k, 0) + c * 2
     return feats
 
 
-def extract_cpp_features(code: str) -> Counter[str]:
-    feats: Counter[str] = Counter()
+def extract_ast_features(code: str, cython_code: str = "") -> Counter[str]:
+    return Counter(_extract_ast_cached(code, cython_code))
+
+
+@lru_cache(maxsize=4096)
+def _extract_cpp_cached(code: str) -> dict[str, int]:
+    feats: dict[str, int] = {}
     if not code.strip():
         return feats
     low = code.lower()
     for kw, pat in _CPP_KW_RES:
         if c := len(pat.findall(low)):
-            feats[f"KW:{kw}"] += min(c, 20)
+            feats[f"KW:{kw}"] = min(c, 20)
     toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", code)[:400]
     for a, b in zip(toks, toks[1:]):
-        feats[f"BG:{a}->{b}"] += 1
+        k = f"BG:{a}->{b}"
+        feats[k] = feats.get(k, 0) + 1
     return feats
+
+
+def extract_cpp_features(code: str) -> Counter[str]:
+    return Counter(_extract_cpp_cached(code))
 
 
 def extract_text_features(text: str) -> Counter[str]:
@@ -244,20 +287,28 @@ def extract_text_features(text: str) -> Counter[str]:
     return feats
 
 
-def effective_channel_count(feature_bags: Sequence[Counter[str]]) -> tuple[float, float]:
+def effective_channel_count(feature_bags: Sequence[Counter[str] | dict[str, int]]) -> tuple[float, float]:
     n = len(feature_bags)
     if n <= 1:
         return float(n), float(n)
-    df: Counter[str] = Counter(k for b in feature_bags for k in b)
+    df: dict[str, int] = {}
+    for b in feature_bags:
+        for k in b:
+            df[k] = df.get(k, 0) + 1
     if not df:
         return 1.0, 1.0
-    vocab = list(df)
-    idx = {k: i for i, k in enumerate(vocab)}
-    idf = 1.0 + np.log((1.0 + n) / (1.0 + np.fromiter((df[k] for k in vocab), dtype=np.float64)))
-    M = np.zeros((n, len(vocab)), dtype=np.float64)
+    m = len(df)
+    idx = {k: i for i, k in enumerate(df)}
+    idf = 1.0 + np.log((1.0 + n) / (1.0 + np.fromiter(df.values(), dtype=np.float64, count=m)))
+    M = np.zeros((n, m), dtype=np.float64)
+    lut = _LOG_TF_LUT
+    lut_len = len(lut)
+    idx_get = idx.__getitem__
     for r, bag in enumerate(feature_bags):
+        row = M[r]
         for k, v in bag.items():
-            M[r, idx[k]] = (1.0 + math.log(max(v, 1))) * idf[idx[k]]
+            ci = idx_get(k)
+            row[ci] = (lut[v] if 0 <= v < lut_len else (1.0 + math.log(max(v, 1)))) * idf[ci]
     norms = np.linalg.norm(M, axis=1)
     good = norms > 1e-12
     M[good] /= norms[good, None]
@@ -322,32 +373,8 @@ def render_blackboard(
     rank = rank_key_fn or (lambda e: float(e.get(score_key, 0.0)) if higher_is_better else -float(e.get(score_key, 0.0)))
     parts = ["=== SHARED ROOM TRANSCRIPT & VERIFIED SUBMISSIONS ==="]
 
-    vis = [e for e in entries if e.get("board_note") or (e.get("code") and not e.get(valid_key))]
-    if vis:
-        parts.append("\n--- Recent Room Activity ---")
-        recent = vis[-max_recent_notes:]
-        if code_budget is not None:
-            # Keep the newest occurrence of identical updates by the same author.
-            seen = set()
-            unique = []
-            for e in reversed(recent):
-                key = (e["agent_idx"], e.get("board_note"), e.get("error"), e.get(score_key), e.get(valid_key))
-                if key not in seen:
-                    unique.append(e)
-                    seen.add(key)
-            recent = reversed(unique)
-        for e in recent:
-            who = f"Agent {e['agent_idx']}" + (" (you)" if e["agent_idx"] == agent_idx else "")
-            if not e.get("code"):
-                vtag = "message-only"
-            elif e.get(valid_key):
-                vtag = f"dev={e[score_key]:.4g}" + (f" | {e['summary_line']}" if e.get("summary_line") else "")
-            else:
-                err = str(e.get("error", "")).replace("\n", " ").strip()[:110]
-                vtag = f"dev=FAIL({err})" if err else "dev=INVALID"
-            note = (e.get("board_note") or "").strip()[:max_note_chars]
-            parts.append(f"[Round {e['round_idx']} | {who} | {vtag}]" + (f": {note}" if note else ""))
-
+    # Place slow-changing verified code BEFORE fast-changing recent notes so
+    # consecutive rounds and sibling peers maximize provider KV-prefix cache hits.
     valid = [e for e in entries if e.get(valid_key) and e.get("code")]
     if valid:
         best_by_a: dict[int, dict[str, Any]] = {}
@@ -361,7 +388,7 @@ def render_blackboard(
             if lv is not ranked[0] and (lv.get("code") != ranked[0].get("code") or (lv.get("cython_code") or "") != (ranked[0].get("cython_code") or "")):
                 ranked.append(lv)
 
-        parts.append(f"\n--- Verified Code in Room (Top {len(ranked)}) ---")
+        parts.append("\n--- Verified Code in Room ---")
         shown_sets: list[tuple[int, set[str]]] = []
         full_n = 0
         for ri, e in enumerate(ranked, 1):
@@ -394,13 +421,39 @@ def render_blackboard(
             full_n += 1
             parts.append(block)
 
+    vis = [e for e in entries if e.get("board_note") or (e.get("code") and not e.get(valid_key))]
+    if vis:
+        parts.append("\n--- Recent Room Activity ---")
+        recent = vis[-max_recent_notes:]
+        if code_budget is not None:
+            # Keep the newest occurrence of identical updates by the same author.
+            seen = set()
+            unique = []
+            for e in reversed(recent):
+                key = (e["agent_idx"], e.get("board_note"), e.get("error"), e.get(score_key), e.get(valid_key))
+                if key not in seen:
+                    unique.append(e)
+                    seen.add(key)
+            recent = reversed(unique)
+        for e in recent:
+            who = f"Agent {e['agent_idx']}" + (" (you)" if e["agent_idx"] == agent_idx else "")
+            if not e.get("code"):
+                vtag = "message-only"
+            elif e.get(valid_key):
+                vtag = f"dev={e[score_key]:.4g}" + (f" | {e['summary_line']}" if e.get("summary_line") else "")
+            else:
+                err = str(e.get("error", "")).replace("\n", " ").strip()[:110]
+                vtag = f"dev=FAIL({err})" if err else "dev=INVALID"
+            note = (e.get("board_note") or "").strip()[:max_note_chars]
+            parts.append(f"[Round {e['round_idx']} | {who} | {vtag}]" + (f": {note}" if note else ""))
+
     own = [e for e in entries if e["agent_idx"] == agent_idx]
     if own and own[-1].get("code") and not own[-1].get(valid_key):
         parts.append(f"\n--- Your Last Submission (Round {own[-1]['round_idx']} Failed) ---\nError: {str(own[-1].get('error', ''))[:320]}")
     return "\n".join(parts)
 
 
-def _cosine_bag(a: Counter[str], b: Counter[str]) -> float:
+def _cosine_bag(a: Counter[str] | dict[str, int], b: Counter[str] | dict[str, int]) -> float:
     if not a or not b:
         return 0.0
     if len(a) > len(b):
@@ -409,12 +462,55 @@ def _cosine_bag(a: Counter[str], b: Counter[str]) -> float:
     return num / (math.sqrt(sum(v * v for v in a.values())) * math.sqrt(sum(v * v for v in b.values()))) if num else 0.0
 
 
+def _pairwise_raw_cosine(bags: Sequence[dict[str, int] | Counter[str]]) -> np.ndarray:
+    n = len(bags)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    idx: dict[str, int] = {}
+    for b in bags:
+        for k in b:
+            if k not in idx:
+                idx[k] = len(idx)
+    if not idx:
+        return np.zeros((n, n), dtype=np.float64)
+    M = np.zeros((n, len(idx)), dtype=np.float64)
+    idx_get = idx.__getitem__
+    for r, b in enumerate(bags):
+        row = M[r]
+        for k, v in b.items():
+            row[idx_get(k)] = v
+    norms = np.linalg.norm(M, axis=1)
+    good = norms > 1e-12
+    M[good] /= norms[good, None]
+    M[~good] = 0.0
+    return M @ M.T
+
+
 def compute_emergent_swarm_metrics(
     roster: Sequence[str], steps: Sequence[dict[str, Any]], code_feat_fn: Callable[..., Counter[str]],
     valid_key: str, best_step: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    two = len(inspect.signature(code_feat_fn).parameters) >= 2
-    feat = lambda s: (code_feat_fn(s.get("code") or "", s.get("cython_code") or "") if two else code_feat_fn(s.get("code") or "")) if (s.get("code") or s.get("cython_code")) else Counter()
+    use_fast_ast = code_feat_fn is extract_ast_features
+    use_fast_cpp = code_feat_fn is extract_cpp_features
+    two = True if use_fast_ast else (False if use_fast_cpp else len(inspect.signature(code_feat_fn).parameters) >= 2)
+    local_feat_cache: dict[tuple[str, str], dict[str, int] | Counter[str]] = {}
+
+    def feat(s: dict[str, Any]) -> dict[str, int] | Counter[str]:
+        c = s.get("code") or ""
+        cy = s.get("cython_code") or ""
+        if not c and not cy:
+            return {}
+        if use_fast_ast:
+            return _extract_ast_cached(c, cy)
+        if use_fast_cpp:
+            return _extract_cpp_cached(c)
+        ck = (c, cy if two else "")
+        res = local_feat_cache.get(ck)
+        if res is None:
+            res = code_feat_fn(c, cy) if two else code_feat_fn(c)
+            local_feat_cache[ck] = res
+        return res
+
     fam = lambda s: str(s.get("model_short_id") or roster[int(s.get("agent_idx", 0))])
     fc = [feat(s) for s in steps]
     c_i = [i for i, s in enumerate(steps) if s.get("code")]
@@ -422,9 +518,17 @@ def compute_emergent_swarm_metrics(
     iv_i = [i for i in c_i if not steps[i].get(valid_key)]
     notes = [s["board_note"] for s in steps if s.get("board_note")]
     rids = sorted({int(s["round_idx"]) for s in steps})
-    k_by_r = {f"k_valid_r{r}": effective_channel_count([fc[i] for i in v_i if int(steps[i]["round_idx"]) == r])[0] for r in rids}
+    v_by_r: dict[int, list[dict[str, int] | Counter[str]]] = {r: [] for r in rids}
+    for i in v_i:
+        v_by_r[int(steps[i]["round_idx"])].append(fc[i])
+    k_by_r = {f"k_valid_r{r}": effective_channel_count(v_by_r[r])[0] for r in rids}
     initial = k_by_r.get("k_valid_r1", 0.0)
     rho_persist = k_by_r[f"k_valid_r{rids[-1]}"] / initial if len(rids) >= 2 and initial else None
+
+    # Compute all pairwise valid-step cosines in one BLAS matmul instead of O(N^2) Python loops.
+    v_pos = {step_idx: pos for pos, step_idx in enumerate(v_i)}
+    v_meta = [(int(steps[j]["round_idx"]), int(steps[j]["agent_idx"]), fam(steps[j])) for j in v_i]
+    cos_mat = _pairwise_raw_cosine([fc[j] for j in v_i])
 
     r2 = [(i, s) for i, s in enumerate(steps) if int(s["round_idx"]) >= 2]
     pm = xfm = fp = xfp = hyb = r2c = 0
@@ -437,7 +541,10 @@ def compute_emergent_swarm_metrics(
             xfm += int(any(roster[p] != fi for p in pars))
         if s.get("code") and s.get(valid_key):
             r2c += 1
-            priors = [(_cosine_bag(fc[i], fc[j]), int(steps[j]["agent_idx"]), fam(steps[j])) for j in v_i if int(steps[j]["round_idx"]) < int(s["round_idx"])]
+            pi = v_pos[i]
+            sr = int(s["round_idx"])
+            row = cos_mat[pi]
+            priors = [(float(row[q]), a_q, f_q) for q, (r_q, a_q, f_q) in enumerate(v_meta) if r_q < sr]
             if priors:
                 sim, peer, family = max(priors)
                 if sim >= 0.65 and (peer != ai or (relay and family != fi)):
@@ -447,8 +554,14 @@ def compute_emergent_swarm_metrics(
 
     cfp = cxf = False
     if best_step and best_step.get("code") and int(best_step.get("round_idx", 1)) >= 2:
-        cb, ai, fi, br = feat(best_step), int(best_step["agent_idx"]), fam(best_step), int(best_step["round_idx"])
-        priors = [(_cosine_bag(cb, fc[j]), int(steps[j]["agent_idx"]), fam(steps[j])) for j in v_i if int(steps[j]["round_idx"]) < br]
+        ai, fi, br = int(best_step["agent_idx"]), fam(best_step), int(best_step["round_idx"])
+        best_vpos = next((pos for pos, idx in enumerate(v_i) if steps[idx] is best_step), None)
+        if best_vpos is not None:
+            row = cos_mat[best_vpos]
+            priors = [(float(row[q]), a_q, f_q) for q, (r_q, a_q, f_q) in enumerate(v_meta) if r_q < br]
+        else:
+            cb = feat(best_step)
+            priors = [(_cosine_bag(cb, fc[v_i[q]]), a_q, f_q) for q, (r_q, a_q, f_q) in enumerate(v_meta) if r_q < br]
         if priors:
             sv, ta, tf = max(priors)
             if sv >= 0.65 and (ta != ai or (relay and tf != fi)):
@@ -530,21 +643,33 @@ class OpenEndedAdapter:
             self._cache.popitem(last=False)
         return res
 
+    def _build_step(self, round_idx: int, a: int, mid: str, r: LLMResponse, code: str, res: tuple[bool, float, float, float, str]) -> dict[str, Any]:
+        val, dsc, _, ddt, err = res
+        meta = parse_swarm_metadata(r.content, has_code=bool(code))
+        return {
+            "round_idx": round_idx, "agent_idx": a, "model_short_id": mid, "action": meta.action,
+            "parent_agents": meta.parent_agents, "raw_parents": meta.raw_parents, "board_note": meta.board_note,
+            "code": code, "dev_valid": val, "dev_score": dsc if (val and math.isfinite(dsc)) else 0.0,
+            "dev_elapsed_s": ddt, "error": r.error or err, "summary_line": f"dt={ddt:.2f}s" if val else "",
+            "estimated_usd": r.estimated_usd, "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
+            "reasoning_tokens": r.reasoning_tokens, "cached_tokens": r.cached_tokens,
+            "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
+        }
+
+    async def eval_one(self, round_idx: int, agent_idx: int, mid: str, r: LLMResponse, inflight: dict[Any, asyncio.Task]) -> dict[str, Any]:
+        code = extract_python_block(r.content, self._marker)
+        task = inflight.get(code)
+        if task is None:
+            task = asyncio.create_task(self._eval(code, False))
+            inflight[code] = task
+        res = await task
+        return self._build_step(round_idx, agent_idx, mid, r, code, res)
+
     async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
         codes = [extract_python_block(r.content, self._marker) for r in resps]
         evals = await eval_unique_async(codes, lambda c: self._eval(c, False))
-        steps = []
-        for a, (mid, r, code, (val, dsc, _, ddt, err)) in enumerate(zip(round_models, resps, codes, evals)):
-            meta = parse_swarm_metadata(r.content, has_code=bool(code))
-            steps.append({
-                "round_idx": round_idx, "agent_idx": a, "model_short_id": mid, "action": meta.action,
-                "parent_agents": meta.parent_agents, "raw_parents": meta.raw_parents, "board_note": meta.board_note,
-                "code": code, "dev_valid": val, "dev_score": dsc if (val and math.isfinite(dsc)) else 0.0,
-                "dev_elapsed_s": ddt, "error": r.error or err, "summary_line": f"dt={ddt:.2f}s" if val else "",
-                "estimated_usd": r.estimated_usd, "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
-                "reasoning_tokens": r.reasoning_tokens, "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
-            })
-        return steps
+        return [self._build_step(round_idx, a, mid, r, code, res)
+                for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals))]
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         sv, ssc = False, 0.0
@@ -597,7 +722,10 @@ async def run_swarm(
                 f"\n{cond.rounds} rounds. {instructions} Submit complete fenced code first for dev evaluation. "
                 "No tool calls. Keep reasoning concise."
             )
-        elif shared:
+            # Place per-agent posture AFTER shared system+instructions to maximize KV prefix reuse.
+            systems.append(adapter.system_prompt + instructions + (PROMPT_POSTURES[posture] if posture else ""))
+            continue
+        if shared:
             instructions = SWARM_PROTOCOL_ADDON.format(
                 agent_idx=a, n_agents=n_agents, max_idx=n_agents - 1, total_rounds=cond.rounds
             )
@@ -617,9 +745,10 @@ async def run_swarm(
             if response.finish_reason == "http_error" or attempt == transport_retries:
                 raise RuntimeError(f"Transport failure in round {r}, agent {a}; saved successful replies")
 
+    eval_one_fn = getattr(adapter, "eval_one", None)
     for r_idx in range(len(board) // n_agents + 1, cond.rounds + 1):
         r_models = [cond.model_for(r_idx, a) for a in range(n_agents)]
-        jobs = []
+        prompts = []
         common = compact_board(board, adapter, n_agents) if compact and shared else None
         for a in range(n_agents):
             if compact:
@@ -648,18 +777,42 @@ async def run_swarm(
                     + (f" | {le['summary_line']}" if le.get("summary_line") else "")
                     + (f" | error={le.get('error', '')[:200]}" if le.get("error") else "")
                 )
-            usr_p = f"{header}\n\n{view}\n\nRound {r_idx}/{cond.rounds} — Agent {a}: Make your contribution now{adapter.turn_suffix()}."
-            jobs.append(asyncio.create_task(request(r_idx, a, usr_p)))
+            prompts.append(f"{header}\n\n{view}\n\nRound {r_idx}/{cond.rounds} — Agent {a}: Make your contribution now{adapter.turn_suffix()}.")
 
-        try:
-            resps = await asyncio.gather(*jobs)
-        except BaseException:
-            for job in jobs:
-                job.cancel()
-            await asyncio.gather(*jobs, return_exceptions=True)
-            raise
-        replies.clear()
-        round_steps = await adapter.eval_round(r_idx, r_models, resps)
+        if callable(eval_one_fn):
+            # Stream-pipeline: evaluate each agent immediately when its LLM call returns
+            # while slower peers are still streaming, preserving the exact round barrier.
+            inflight: dict[Any, asyncio.Task] = {}
+
+            async def _req_and_eval(a: int, mid: str, prompt: str) -> tuple[LLMResponse, dict[str, Any]]:
+                resp = await request(r_idx, a, prompt)
+                step = await eval_one_fn(r_idx, a, mid, resp, inflight)
+                return resp, step
+
+            jobs = [asyncio.create_task(_req_and_eval(a, r_models[a], prompts[a])) for a in range(n_agents)]
+            try:
+                pairs = await asyncio.gather(*jobs)
+            except BaseException:
+                for job in jobs:
+                    job.cancel()
+                for t in inflight.values():
+                    t.cancel()
+                await asyncio.gather(*jobs, *inflight.values(), return_exceptions=True)
+                raise
+            replies.clear()
+            resps = [p[0] for p in pairs]
+            round_steps = [p[1] for p in pairs]
+        else:
+            jobs = [asyncio.create_task(request(r_idx, a, prompts[a])) for a in range(n_agents)]
+            try:
+                resps = await asyncio.gather(*jobs)
+            except BaseException:
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+                raise
+            replies.clear()
+            round_steps = await adapter.eval_round(r_idx, r_models, resps)
         if [st["agent_idx"] for st in round_steps] != list(range(n_agents)):
             raise ValueError("Evaluator returned missing or out-of-order agents")
         for st in round_steps:

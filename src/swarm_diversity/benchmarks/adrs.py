@@ -16,11 +16,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from swarm_diversity.fork_eval import DiskEvalCache, ForkWorkerPool
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
     candidate_env,
     run_subprocess_pgrp,
 )
+
+_ADRS_POOL = ForkWorkerPool(max_total_servers=12)
+_ADRS_CACHE = DiskEvalCache("adrs")
 
 ADRS_CACHE = Path(os.environ.get("SWARM_ADRS_CACHE", "/tmp/bmk_cache/adrs"))
 ADRS_UPSTREAM_REPO = "https://github.com/lynnliu030/ADRS.git"
@@ -126,112 +130,199 @@ class ADRSEvalResult:
         return asdict(self)
 
 
-_WORKER = r'''
-import contextlib, io, json, math, os, shutil, sys, tempfile, time, warnings
+_ADRS_ENGINE = r'''
+import bisect, contextlib, io, json, math, os, shutil, sys, tempfile, time, warnings
 from pathlib import Path
 import numpy as np
 warnings.filterwarnings("ignore")
-pl = json.loads(sys.stdin.read())
-tname, code, eval_s, root = pl["task_name"], pl["code"], pl["eval_sealed"], Path(pl["adrs_cache"])
-t_all = time.perf_counter()
-def fail(m): print(json.dumps({"valid": False, "dev_score": 0.0, "test_score": 0.0, "dev_elapsed_s": time.perf_counter()-t_all, "error": str(m)[:300]})); sys.exit(0)
-try:
+
+def _shm_base():
+    p = Path("/dev/shm")
+    return str(p) if (p.is_dir() and os.access(p, os.W_OK | os.X_OK)) else None
+
+def _exact_prefix_hit_pct(df):
+    # Mathematically identical to sequential character-Trie LCP:
+    # max_{j<i} LCP(s_i, s_j) is attained by the lexicographic predecessor or successor in seen.
+    rows = ["".join(r) for r in df.to_numpy()]
+    seen = []
+    tot_hit = 0
+    tot_len = 0
+    for s in rows:
+        slen = len(s)
+        tot_len += slen
+        pos = bisect.bisect_left(seen, s)
+        best = 0
+        if pos > 0:
+            p = seen[pos - 1]
+            lim = slen if slen < len(p) else len(p)
+            i = 0
+            while i < lim and s[i] == p[i]:
+                i += 1
+            best = i
+        if pos < len(seen):
+            q = seen[pos]
+            lim = slen if slen < len(q) else len(q)
+            if lim > best and s[:best] == q[:best]:
+                i = best
+                while i < lim and s[i] == q[i]:
+                    i += 1
+                best = i
+        tot_hit += best
+        seen.insert(pos, s)
+    return 100.0 * tot_hit / tot_len if tot_len > 0 else 0.0
+
+def init_server(args):
+    tname = args["task_name"]
+    root = Path(args["adrs_cache"])
+    ctx = {"task_name": tname, "root": root}
     if tname == "adrs_cant_be_late":
-        ns = {"np": np, "math": math}; exec(code, ns); Cls = ns["SpotPolicy"]
         bd = root / "cant-be-late/simulator/real/ddl=search+task=48+overhead=0.02/real"
         dev_f = sorted((bd / "us-west-2a_k80_1/traces/random_start").glob("*.json"))[:10] + sorted((bd / "us-west-2a_v100_1/traces/random_start").glob("*.json"))[:10]
         tst_f = sorted((bd / "us-west-2b_k80_1/traces/random_start").glob("*.json"))[:10] + sorted((bd / "us-west-2b_v100_1/traces/random_start").glob("*.json"))[:10]
-        def sim(fs):
-            scs = []
-            for idx, tf in enumerate(fs):
-                d = json.loads(tf.read_text()); arr = d["data"]; gap = float(d["metadata"].get("gap_seconds", 600))/3600.0
-                th, dh, oh = 48.0, [54.0, 62.0, 72.0, 84.0][idx % 4], 0.20
-                pol = Cls(); getattr(pol, "reset", lambda: None)()
-                wd = el = cost = poh = 0.0; lc, hist = "NONE", []
-                for tk in range(min(int(math.ceil(dh/gap))+2, len(arr))):
-                    if wd >= th - 1e-9 or el >= dh - 1e-9: break
-                    hs = arr[tk] == 0; hist.append(int(hs))
-                    if lc == "SPOT" and not hs: lc = "NONE"
-                    act = str(pol.step(hs, lc, el, wd, th, dh, oh, gap, hist)).upper()
-                    if act not in ("SPOT", "ON_DEMAND", "NONE"): fail(f"Invalid action: {act}")
-                    if act == "SPOT" and not hs: act = "NONE"
-                    dt = min(gap, dh - el)
-                    if act != "NONE" and act != lc: poh = oh
-                    if act in ("SPOT", "ON_DEMAND"):
-                        cost += (1.0 if act == "SPOT" else 3.06) * dt
-                        wd += max(0.0, dt - poh); poh = max(0.0, poh - dt)
-                    else: poh = 0.0
-                    lc = act; el += dt
-                od = 3.06 * (th + oh)
-                scs.append(max(0.0, 20.0*(wd/th)-20.0) if wd < th - 1e-4 else max(0.0, 100.0*(1.0 - cost/od)))
-            return float(np.mean(scs))
-        t0 = time.perf_counter(); dev_sc = sim(dev_f); dev_dt = time.perf_counter() - t0
-        test_sc = sim(tst_f) if eval_s else 0.0
+        def _ld(fs):
+            out = []
+            for tf in fs:
+                d = json.loads(tf.read_text())
+                out.append((d["data"], float(d["metadata"].get("gap_seconds", 600)) / 3600.0))
+            return out
+        ctx["dev"] = _ld(dev_f)
+        ctx["test"] = _ld(tst_f)
     elif tname == "adrs_cloudcast":
-        cd = root / "cloudcast"; sys.path.insert(0, str(cd)); os.chdir(cd)
+        cd = root / "cloudcast"
+        sys.path.insert(0, str(cd)); os.chdir(cd)
         import networkx as nx
         from broadcast import BroadCastTopology
         from utils import make_nx_graph
         from simulator import BCSimulator
-        ns = {"nx": nx, "np": np, "BroadCastTopology": BroadCastTopology, "math": math}; exec(code, ns); fn = ns["search_algorithm"]
-        def run_c(cfgs):
-            scs = []
+        ctx.update({"nx": nx, "BroadCastTopology": BroadCastTopology, "BCSimulator": BCSimulator})
+        def _lc(cfgs):
+            out = []
             for cn in cfgs:
                 cfg = json.loads((cd / "examples/config" / cn).read_text())
-                G = make_nx_graph(str(cd/"profiles/cost.csv"), str(cd/"profiles/throughput.csv"), num_vms=cfg.get("num_vms", 1))
-                topo = fn(cfg["source_node"], list(cfg["dest_nodes"]), G.copy(), int(cfg["num_partitions"]))
-                for d in cfg["dest_nodes"]:
-                    for p in range(int(cfg["num_partitions"])):
-                        es = topo.paths[d][str(p)]
-                        if not es or es[0][0] != cfg["source_node"] or es[-1][1] != d or any(not G.has_edge(a, b) for a, b, _ in es): fail(f"Invalid path in {cn}")
-                cc_tmp = tempfile.mkdtemp(prefix="cc_sim_")
-                try:
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        _, cost = BCSimulator(num_vms=cfg.get("num_vms", 1), output_dir=cc_tmp).evaluate_path(topo, cfg)
-                finally:
-                    shutil.rmtree(cc_tmp, ignore_errors=True)
-                if not math.isfinite(cost) or cost <= 0: fail(f"Invalid cost {cost}")
-                scs.append(1000.0 / cost)
-            return float(np.mean(scs))
-        t0 = time.perf_counter(); dev_sc = run_c(["intra_aws.json", "intra_azure.json", "intra_gcp.json"]); dev_dt = time.perf_counter() - t0
-        test_sc = run_c(["inter_agz.json", "inter_gaz2.json"]) if eval_s else 0.0
+                G = make_nx_graph(str(cd / "profiles/cost.csv"), str(cd / "profiles/throughput.csv"), num_vms=cfg.get("num_vms", 1))
+                out.append((cn, cfg, G))
+            return out
+        ctx["dev"] = _lc(["intra_aws.json", "intra_azure.json", "intra_gcp.json"])
+        ctx["test"] = _lc(["inter_agz.json", "inter_gaz2.json"])
     elif tname == "adrs_llm_sql":
         sd = root / "llm_sql"; sys.path.insert(0, str(sd))
         import pandas as pd
-        from utils import evaluate_df_prefix_hit_cnt
-        ns = {"pd": pd, "np": np, "math": math}; exec(code, ns); fn = ns["reorder_dataframe"]
-        def run_t(fs):
-            scs = []
+        ctx["pd"] = pd
+        def _lt(fs):
+            out = []
             for fnm in fs:
-                raw = pd.read_csv(sd / "datasets" / fnm).head(2000).fillna("").astype(str); cols = sorted(raw.columns.tolist())
-                t1 = time.perf_counter(); out = fn(raw.copy()); dt = time.perf_counter() - t1
-                if not isinstance(out, pd.DataFrame) or len(out) != len(raw) or sorted(out.columns.tolist()) != cols: fail(f"Invalid DF on {fnm}")
-                os_ = out.fillna("").astype(str)
-                if sorted(tuple(r) for r in os_[cols].to_numpy()) != sorted(tuple(r) for r in raw[cols].to_numpy()): fail(f"Row multiset mismatch on {fnm}")
-                with contextlib.redirect_stdout(io.StringIO()): _, hit = evaluate_df_prefix_hit_cnt(os_)
-                scs.append(0.95 * float(hit) + 0.05 * (100.0 / (1.0 + dt)))
-            return float(np.mean(scs))
-        t0 = time.perf_counter(); dev_sc = run_t(["movies.csv", "beer.csv"]); dev_dt = time.perf_counter() - t0
-        test_sc = run_t(["products.csv", "PDMX.csv"]) if eval_s else 0.0
+                raw = pd.read_csv(sd / "datasets" / fnm).head(2000).fillna("").astype(str)
+                cols = sorted(raw.columns.tolist())
+                ref_rows = sorted(tuple(r) for r in raw[cols].to_numpy())
+                out.append((fnm, raw, cols, ref_rows))
+            return out
+        ctx["dev"] = _lt(["movies.csv", "beer.csv"])
+        ctx["test"] = _lt(["products.csv", "PDMX.csv"])
     elif tname == "adrs_txn_scheduling":
         td = root / "txn_scheduling"; sys.path.insert(0, str(td))
         from txn_simulator import Workload
         from workloads import WORKLOAD_1, WORKLOAD_2, WORKLOAD_3
-        ns = {"np": np, "math": math, "time": time}; exec(code, ns); fn = ns["schedule_transactions"]
-        def run_w(wls):
-            scs = []
-            for wn, wd in wls:
-                wl = Workload(wd); seq = list(fn(wl))
-                if len(seq) != wl.num_txns or set(seq) != set(range(wl.num_txns)): fail(f"Invalid perm on {wn}")
-                scs.append(100000.0 / (1.0 + float(wl.get_opt_seq_cost(seq))))
-            return float(np.mean(scs))
-        t0 = time.perf_counter(); dev_sc = run_w([("W1", WORKLOAD_1), ("W2", WORKLOAD_2)]); dev_dt = time.perf_counter() - t0
-        test_sc = run_w([("W3", WORKLOAD_3)]) if eval_s else 0.0
-    else:
-        fail(f"Unknown ADRS task: {tname}")
-    print(json.dumps({"valid": True, "dev_score": dev_sc, "test_score": test_sc, "dev_elapsed_s": dev_dt, "error": ""}))
-except Exception as exc:
-    fail(f"{type(exc).__name__}: {exc}")
+        ctx.update({"Workload": Workload, "dev": [("W1", WORKLOAD_1), ("W2", WORKLOAD_2)], "test": [("W3", WORKLOAD_3)]})
+    return ctx
+
+def handle_request(pl, ctx):
+    tname, code, eval_s = pl["task_name"], pl["code"], bool(pl["eval_sealed"])
+    t_all = time.perf_counter()
+    def fail(m):
+        return {"valid": False, "dev_score": 0.0, "test_score": 0.0, "dev_elapsed_s": time.perf_counter()-t_all, "error": str(m)[:300]}
+    try:
+        if tname == "adrs_cant_be_late":
+            ns = {"np": np, "math": math}; exec(code, ns); Cls = ns["SpotPolicy"]
+            def sim(traces):
+                scs = []
+                for idx, (arr, gap) in enumerate(traces):
+                    th, dh, oh = 48.0, [54.0, 62.0, 72.0, 84.0][idx % 4], 0.20
+                    pol = Cls(); getattr(pol, "reset", lambda: None)()
+                    wd = el = cost = poh = 0.0; lc, hist = "NONE", []
+                    for tk in range(min(int(math.ceil(dh/gap))+2, len(arr))):
+                        if wd >= th - 1e-9 or el >= dh - 1e-9: break
+                        hs = arr[tk] == 0; hist.append(int(hs))
+                        if lc == "SPOT" and not hs: lc = "NONE"
+                        act = str(pol.step(hs, lc, el, wd, th, dh, oh, gap, hist)).upper()
+                        if act not in ("SPOT", "ON_DEMAND", "NONE"): raise ValueError(f"Invalid action: {act}")
+                        if act == "SPOT" and not hs: act = "NONE"
+                        dt = min(gap, dh - el)
+                        if act != "NONE" and act != lc: poh = oh
+                        if act in ("SPOT", "ON_DEMAND"):
+                            cost += (1.0 if act == "SPOT" else 3.06) * dt
+                            wd += max(0.0, dt - poh); poh = max(0.0, poh - dt)
+                        else: poh = 0.0
+                        lc = act; el += dt
+                    od = 3.06 * (th + oh)
+                    scs.append(max(0.0, 20.0*(wd/th)-20.0) if wd < th - 1e-4 else max(0.0, 100.0*(1.0 - cost/od)))
+                return float(np.mean(scs))
+            t0 = time.perf_counter(); dev_sc = sim(ctx["dev"]); dev_dt = time.perf_counter() - t0
+            test_sc = sim(ctx["test"]) if eval_s else 0.0
+        elif tname == "adrs_cloudcast":
+            nx, BroadCastTopology, BCSimulator = ctx["nx"], ctx["BroadCastTopology"], ctx["BCSimulator"]
+            ns = {"nx": nx, "np": np, "BroadCastTopology": BroadCastTopology, "math": math}; exec(code, ns); fn = ns["search_algorithm"]
+            shm = _shm_base()
+            def run_c(cfgs):
+                scs = []
+                for cn, cfg, G in cfgs:
+                    topo = fn(cfg["source_node"], list(cfg["dest_nodes"]), G.copy(), int(cfg["num_partitions"]))
+                    for d in cfg["dest_nodes"]:
+                        for p in range(int(cfg["num_partitions"])):
+                            es = topo.paths[d][str(p)]
+                            if not es or es[0][0] != cfg["source_node"] or es[-1][1] != d or any(not G.has_edge(a, b) for a, b, _ in es):
+                                raise ValueError(f"Invalid path in {cn}")
+                    cc_tmp = tempfile.mkdtemp(prefix="cc_sim_", dir=shm)
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            _, cost = BCSimulator(num_vms=cfg.get("num_vms", 1), output_dir=cc_tmp).evaluate_path(topo, cfg)
+                    finally:
+                        shutil.rmtree(cc_tmp, ignore_errors=True)
+                    if not math.isfinite(cost) or cost <= 0: raise ValueError(f"Invalid cost {cost}")
+                    scs.append(1000.0 / cost)
+                return float(np.mean(scs))
+            t0 = time.perf_counter(); dev_sc = run_c(ctx["dev"]); dev_dt = time.perf_counter() - t0
+            test_sc = run_c(ctx["test"]) if eval_s else 0.0
+        elif tname == "adrs_llm_sql":
+            pd = ctx["pd"]
+            ns = {"pd": pd, "np": np, "math": math}; exec(code, ns); fn = ns["reorder_dataframe"]
+            def run_t(tables):
+                scs = []
+                for fnm, raw, cols, ref_rows in tables:
+                    t1 = time.perf_counter(); out = fn(raw.copy()); dt = time.perf_counter() - t1
+                    if not isinstance(out, pd.DataFrame) or len(out) != len(raw) or sorted(out.columns.tolist()) != cols:
+                        raise ValueError(f"Invalid DF on {fnm}")
+                    os_ = out.fillna("").astype(str)
+                    if sorted(tuple(r) for r in os_[cols].to_numpy()) != ref_rows:
+                        raise ValueError(f"Row multiset mismatch on {fnm}")
+                    hit = _exact_prefix_hit_pct(os_)
+                    scs.append(0.95 * float(hit) + 0.05 * (100.0 / (1.0 + dt)))
+                return float(np.mean(scs))
+            t0 = time.perf_counter(); dev_sc = run_t(ctx["dev"]); dev_dt = time.perf_counter() - t0
+            test_sc = run_t(ctx["test"]) if eval_s else 0.0
+        elif tname == "adrs_txn_scheduling":
+            Workload = ctx["Workload"]
+            ns = {"np": np, "math": math, "time": time}; exec(code, ns); fn = ns["schedule_transactions"]
+            def run_w(wls):
+                scs = []
+                for wn, wd in wls:
+                    wl = Workload(wd); seq = list(fn(wl))
+                    if len(seq) != wl.num_txns or set(seq) != set(range(wl.num_txns)):
+                        raise ValueError(f"Invalid perm on {wn}")
+                    scs.append(100000.0 / (1.0 + float(wl.get_opt_seq_cost(seq))))
+                return float(np.mean(scs))
+            t0 = time.perf_counter(); dev_sc = run_w(ctx["dev"]); dev_dt = time.perf_counter() - t0
+            test_sc = run_w(ctx["test"]) if eval_s else 0.0
+        else:
+            return fail(f"Unknown ADRS task: {tname}")
+        return {"valid": True, "dev_score": dev_sc, "test_score": test_sc, "dev_elapsed_s": dev_dt, "error": ""}
+    except Exception as exc:
+        return fail(f"{type(exc).__name__}: {exc}")
+'''
+
+_WORKER = _ADRS_ENGINE + r'''
+pl = json.loads(sys.stdin.read())
+ctx = init_server({"task_name": pl["task_name"], "adrs_cache": pl["adrs_cache"]})
+print(json.dumps(handle_request(pl, ctx)))
 '''
 
 
@@ -241,20 +332,42 @@ def evaluate_adrs(task_name: str, code: str, eval_sealed: bool = False, timeout_
         ast.parse(code)
     except SyntaxError as exc:
         return ADRSEvalResult(False, 0.0, error=f"SyntaxError: {exc}")
-    to, rc, out, err = run_subprocess_pgrp(
-        [sys.executable, "-c", _WORKER],
-        input_text=json.dumps({"task_name": task_name, "code": code, "eval_sealed": eval_sealed, "adrs_cache": str(ADRS_CACHE)}),
-        timeout=timeout_s, env=candidate_env(),
-    )
-    if to:
-        return ADRSEvalResult(False, 0.0, error=f"Timeout (>{timeout_s:.0f}s)")
-    if rc != 0 or not out.strip():
-        return ADRSEvalResult(False, 0.0, error=f"Subprocess failed (rc={rc}): {err[-220:]}")
-    try:
-        d = json.loads(out.strip().splitlines()[-1])
-        return ADRSEvalResult(bool(d.get("valid")), float(d.get("dev_score", 0.0)), float(d.get("test_score", 0.0)), float(d.get("dev_elapsed_s", 0.0)), str(d.get("error", "")))
-    except Exception as exc:
-        return ADRSEvalResult(False, 0.0, error=f"JSON parse error: {exc}")
+    ckey = f"v2:{task_name}:{int(eval_sealed)}:{code}"
+    if (cached := _ADRS_CACHE.get(ckey)) is not None:
+        return ADRSEvalResult(bool(cached.get("valid")), float(cached.get("dev_score", 0.0)),
+                              float(cached.get("test_score", 0.0)), float(cached.get("dev_elapsed_s", 0.0)),
+                              str(cached.get("error", "")))
+    payload = {"task_name": task_name, "code": code, "eval_sealed": eval_sealed, "adrs_cache": str(ADRS_CACHE)}
+    if ForkWorkerPool.enabled():
+        resp = _ADRS_POOL.evaluate(
+            ("adrs", task_name, str(ADRS_CACHE)),
+            _ADRS_ENGINE,
+            {"task_name": task_name, "adrs_cache": str(ADRS_CACHE)},
+            payload,
+            timeout=timeout_s,
+        )
+        if resp.get("timeout"):
+            return ADRSEvalResult(False, 0.0, error=f"Timeout (>{timeout_s:.0f}s)")
+        if not resp.get("ok"):
+            return ADRSEvalResult(False, 0.0, error=str(resp.get("error", "Worker failed"))[-220:])
+        d = resp["result"]
+    else:
+        to, rc, out, err = run_subprocess_pgrp(
+            [sys.executable, "-c", _WORKER],
+            input_text=json.dumps(payload),
+            timeout=timeout_s, env=candidate_env(),
+        )
+        if to:
+            return ADRSEvalResult(False, 0.0, error=f"Timeout (>{timeout_s:.0f}s)")
+        if rc != 0 or not out.strip():
+            return ADRSEvalResult(False, 0.0, error=f"Subprocess failed (rc={rc}): {err[-220:]}")
+        try:
+            d = json.loads(out.strip().splitlines()[-1])
+        except Exception as exc:
+            return ADRSEvalResult(False, 0.0, error=f"JSON parse error: {exc}")
+    _ADRS_CACHE.put(ckey, d)
+    return ADRSEvalResult(bool(d.get("valid")), float(d.get("dev_score", 0.0)), float(d.get("test_score", 0.0)),
+                          float(d.get("dev_elapsed_s", 0.0)), str(d.get("error", "")))
 
 
 def ADRSAdapter(task_name: str, eval_sem: asyncio.Semaphore | None = None) -> OpenEndedAdapter:

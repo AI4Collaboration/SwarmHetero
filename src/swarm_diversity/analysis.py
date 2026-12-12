@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
+import os
+import tempfile
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import fmean
 from typing import Any
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 from scipy.stats import wilcoxon
 
@@ -23,6 +24,9 @@ from swarm_diversity.benchmarks.alphaevolve import ALPHAEVOLVE_16_TASKS
 from swarm_diversity.config import ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP
 from swarm_diversity.plan import AXES, run_status
 from swarm_diversity.swarm import iter_jsonl_records
+
+_ANALYSIS_IDX_DIR = Path(os.environ.get("SWARM_ANALYSIS_CACHE", "/tmp/bmk_cache/analysis_idx"))
+_MEM_SUMMARY_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
 
 _OOD_FN = {
     "ADRS": ("task_name", lambda r: float(r.get("sealed_score", 0.0))),
@@ -32,12 +36,64 @@ _OOD_FN = {
 }
 
 
+def _strip_record_summary(record: dict[str, Any]) -> dict[str, Any]:
+    cid = record.get("condition_id")
+    has_steps = "steps" in record
+    status = run_status(record, CONDITIONS_BY_ID[cid]) if (has_steps and cid in CONDITIONS_BY_ID) else None
+    out = {k: v for k, v in record.items() if k not in ("steps", "best_code")}
+    if has_steps:
+        out["_has_steps"] = True
+        out["_run_status"] = status
+    return out
+
+
+def _load_run_summaries(path: Path) -> list[dict[str, Any]]:
+    """Load stripped run summaries using a stat-validated (mtime_ns, size) index cache."""
+    if not path.exists():
+        return []
+    st = path.stat()
+    resolved = str(path.resolve())
+    mkey = (resolved, st.st_mtime_ns, st.st_size)
+    if (hit := _MEM_SUMMARY_CACHE.get(mkey)) is not None:
+        return hit
+    use_disk = os.environ.get("SWARM_DISABLE_DISK_CACHE") != "1"
+    idx_file = None
+    if use_disk:
+        h = hashlib.sha256(f"v1:{resolved}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:28]
+        idx_file = _ANALYSIS_IDX_DIR / f"{h}.json"
+        if idx_file.is_file():
+            try:
+                rows = json.loads(idx_file.read_bytes())
+                _MEM_SUMMARY_CACHE[mkey] = rows
+                return rows
+            except Exception:
+                pass
+    rows = [_strip_record_summary(rec) for rec in iter_jsonl_records(path)]
+    _MEM_SUMMARY_CACHE[mkey] = rows
+    if idx_file is not None:
+        try:
+            idx_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=idx_file.parent, delete=False) as tf:
+                tmp = Path(tf.name)
+                tf.write(json.dumps(rows, separators=(",", ":")).encode("utf-8"))
+            os.replace(tmp, idx_file)
+        except OSError:
+            pass
+    return rows
+
+
+def _preload_summaries(paths: list[Path]) -> None:
+    """Decompress cold archives in parallel across threads (zlib releases the GIL)."""
+    cold = [p for p in dict.fromkeys(paths) if p.exists()]
+    if len(cold) <= 1:
+        return
+    with ThreadPoolExecutor(max_workers=min(len(cold), os.cpu_count() or 4)) as ex:
+        list(ex.map(_load_run_summaries, cold))
+
+
 def _iter_runs(path: Path) -> Iterator[dict[str, Any]]:
-    """Discard code and turn traces before retaining run summaries."""
-    for record in iter_jsonl_records(path):
-        record.pop("steps", None)
-        record.pop("best_code", None)
-        yield record
+    """Yield run summaries with code and turn traces stripped."""
+    yield from _load_run_summaries(path)
 
 
 def load_gz(path: Path) -> list[dict[str, Any]]:
@@ -93,6 +149,15 @@ def run_v3(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     n3_files = {"ADRS": "results/v3_adrs_n3/runs.jsonl.gz", "AlphaEvolve": "results/v3_alphaevolve_n3/runs.jsonl.gz",
                 "AlgoTune": "results/v3_algotune_n3/runs.jsonl.gz", "ALE-Bench": "results/v3_alebench_n3/runs.jsonl.gz"}
+    sc_files = {"ADRS": ["results/v3_adrs_n3/runs.jsonl.gz", "results/v3_adrs_scale/runs.jsonl.gz"],
+                "AlphaEvolve": ["results/v3_alphaevolve_n3/runs.jsonl.gz", "results/v3_alphaevolve_scale/runs.jsonl.gz"],
+                "AlgoTune": ["results/v3_algotune_n3/runs.jsonl.gz", "results/v3_algotune_scale/runs.jsonl.gz"],
+                "ALE-Bench": ["results/v3_alebench_n3/runs.jsonl.gz", "results/v3_alebench_scale/runs.jsonl.gz"]}
+    _preload_summaries([
+        *(REPO_ROOT / p for p in n3_files.values()),
+        *(REPO_ROOT / p for ps in sc_files.values() for p in ps),
+        REPO_ROOT / "results/v3_openended_n18/runs.jsonl.gz",
+    ])
     n3_ood = {**_OOD_FN, "AlgoTune": ("task_name", lambda r: math.log(max(float(r.get("ood_speedup", 1.0)), 1e-6)))}
     bms = [b for b in (_extract(n, [REPO_ROOT / p], *n3_ood[n], SUITE_ID_MAP["v3_n3"]) for n, p in n3_files.items()) if b["n_tasks"]]
     tot = sum(b["n_tasks"] for b in bms)
@@ -115,10 +180,6 @@ def run_v3(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
     tests = {lbl: paired_stats([v for b in bms for v in gvec(b, a, "n100")], [v for b in bms for v in gvec(b, b2, "n100")]) for lbl, a, b2 in hyps}
 
     sc_cids = ["V3_N3_K1_DDD", "V3_N3_K1_KKK", "V3_N3_K1_GGG", "V3_N3_K3_DKG"] + SUITE_ID_MAP["v3_scale"]
-    sc_files = {"ADRS": ["results/v3_adrs_n3/runs.jsonl.gz", "results/v3_adrs_scale/runs.jsonl.gz"],
-                "AlphaEvolve": ["results/v3_alphaevolve_n3/runs.jsonl.gz", "results/v3_alphaevolve_scale/runs.jsonl.gz"],
-                "AlgoTune": ["results/v3_algotune_n3/runs.jsonl.gz", "results/v3_algotune_scale/runs.jsonl.gz"],
-                "ALE-Bench": ["results/v3_alebench_n3/runs.jsonl.gz", "results/v3_alebench_scale/runs.jsonl.gz"]}
     sbms = [b for b in (_extract(n, [REPO_ROOT / p for p in ps], *n3_ood[n], sc_cids) for n, ps in sc_files.items()) if b["n_tasks"]]
     sg = {"N3_Homo": ["V3_N3_K1_DDD", "V3_N3_K1_KKK", "V3_N3_K1_GGG"], "N3_Hetero": ["V3_N3_K3_DKG"],
           "N6_Homo": ["V3_N6_K1_D6", "V3_N6_K1_K6", "V3_N6_K1_G6"], "N6_Hetero": ["V3_N6_K3_DKG2"],
@@ -144,6 +205,9 @@ def run_v3(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
         md += ["", "## Paired Tests (0-100 Score)", ""] + [f"- **{k}**: Δ={s['delta']:+.2f} [{s['ci95'][0]:+.1f}, {s['ci95'][1]:+.1f}] ({s['wins']}W-{s['losses']}L, p={s['p']:.4g})" for k, s in tests.items()]
         (out_dir / "v3_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
         try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
             fig, ax = plt.subplots(1, 2, figsize=(13, 4.8), dpi=190)
             ax[0].bar(range(len(rows)), [r["score_0_100"] for r in rows], width=0.52, color=["#ef4444", "#f59e0b", "#16a34a"])
             ax[0].set_xticks(range(len(rows))); ax[0].set_xticklabels(["K=1 Homo\n(0.00b)", "K=2 2-Fam\n(0.92b)", "K=3 Full DKG\n(1.58b)"])
@@ -185,6 +249,10 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
         ts = sorted(set.intersection(*(set(by_c[c]) for c in cids)))
         return {c: {t: by_c[c][t] for t in ts} for c in cids} if ts else {}
 
+    _preload_summaries([
+        REPO_ROOT / ("results/" + (bm_prefix[bm][1] if tk == "N12_R4" else f"v3_iso_{bm_prefix[bm][0]}_{tag_map[tk]}") + "/runs.jsonl.gz")
+        for bm in bm_prefix for tk in topos
+    ])
     loaded = {b: {tk: _load(b, tk) for tk in topos} for b in bm_prefix}
 
     def _native(bm: str, tk: str, by_c: dict[str, dict[str, dict[str, Any]]], ts: list[str]) -> dict[str, float]:
@@ -252,6 +320,9 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
            f"(95% CI [{interaction['ci95'][0]:+.1f}, {interaction['ci95'][1]:+.1f}], p={interaction['p']:.3g})."]
     (out_dir / "v3_iso_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
         fig, ax = plt.subplots(1, 3, figsize=(16.5, 4.9), dpi=190)
         xs = np.arange(len(p_rows))
         ax[0].plot(xs, [r["homo_0_100"] for r in p_rows], "o--", lw=2.4, color="#ef4444", label="Homo K=1")
@@ -362,12 +433,12 @@ def _axis_benchmark(root: Path, tag: str, task_key: str, tasks: list[str]) -> di
             groups.setdefault(CONDITIONS_BY_ID[cid].group_tag, set()).add(cid)
         path = root / f"v3_three_axis_{tag}_{source}" / "runs.jsonl.gz"
         used = excluded = invalid = 0
-        for row in iter_jsonl_records(path):
+        for row in _load_run_summaries(path):
             cid, task = row.get("condition_id"), row.get(task_key)
             if (cid not in ids or task not in tasks or row.get("total_calls") != 48
                     or row.get("rounds") != 16 or row.get("swarm_size") != 3
                     or row.get("mode") != CONDITIONS_BY_ID[cid].mode
-                    or ("steps" in row and run_status(row, CONDITIONS_BY_ID[cid]) != "complete")):
+                    or (row.get("_has_steps") and row.get("_run_status") != "complete")):
                 excluded += 1
                 continue
             score = _axis_score(tag, row)

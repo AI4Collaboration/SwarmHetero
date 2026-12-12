@@ -29,6 +29,7 @@ from typing import Any
 
 from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ALGOTUNE_TASKS_DIR, ConditionSpec, RESULTS_DIR, TASKS_BY_NAME, TaskSpec
+from swarm_diversity.fork_eval import DiskEvalCache, ForkWorkerPool, fast_temp_dir
 from swarm_diversity.swarm import (
     SINGLE_THREAD_BLAS_ENV,
     candidate_env,
@@ -39,6 +40,8 @@ from swarm_diversity.swarm import (
 )
 
 CYTHON_SO_CACHE_DIR = Path("/tmp/bmk_cache/cython_so_cache")
+_AT_POOL = ForkWorkerPool(max_total_servers=16)
+_AT_CACHE = DiskEvalCache("algotune")
 _CYTHON_COMPILE_SEM = threading.Semaphore(max(1, min(2, os.cpu_count() or 2)))
 _TIMING_PROTOCOL = "fresh_v2"
 _RE_CY = re.compile(r"```(?:cython|pyx)\s*\n(.*?)```", flags=re.S | re.I)
@@ -233,12 +236,17 @@ def precompile_cython(cython_code: str, timeout_s: float = 90.0) -> tuple[bool, 
     dig = hashlib.sha256(f"{sysconfig.get_config_var('SOABI')}:{language}:{clean}".encode()).hexdigest()[:24]
     CYTHON_SO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = CYTHON_SO_CACHE_DIR / f"_fast_ext_{dig}.so"
+    err_cached = CYTHON_SO_CACHE_DIR / f"_fast_ext_{dig}.err"
     if cached.exists() and cached.stat().st_size > 1024:
         return True, cached, ""
+    if err_cached.is_file():
+        return False, None, err_cached.read_text(encoding="utf-8")
     with cached.with_suffix(".lock").open("a") as lock, _CYTHON_COMPILE_SEM:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if cached.exists() and cached.stat().st_size > 1024:
             return True, cached, ""
+        if err_cached.is_file():
+            return False, None, err_cached.read_text(encoding="utf-8")
         td = Path(tempfile.mkdtemp(prefix=f"cy_{dig[:8]}_", dir=CYTHON_SO_CACHE_DIR))
         try:
             (td / "_fast_ext.pyx").write_text(clean, encoding="utf-8")
@@ -254,7 +262,14 @@ def precompile_cython(cython_code: str, timeout_s: float = 90.0) -> tuple[bool, 
             if timeout:
                 return False, None, f"Cython compilation timed out (>{timeout_s:.0f}s)"
             if rc:
-                return False, None, (err or out)[-1200:]
+                msg = (err or out)[-1200:]
+                try:
+                    tmp_e = td / "_err.tmp"
+                    tmp_e.write_text(msg, encoding="utf-8")
+                    tmp_e.replace(err_cached)
+                except OSError:
+                    pass
+                return False, None, msg
             sos = list(td.glob("_fast_ext*.so"))
             if not sos:
                 return False, None, "Cython build produced no _fast_ext*.so"
@@ -291,9 +306,11 @@ def _evaluate_split(task, solver, data: dict[str, Any]) -> EvalResult:
     if not total or len(refs) != total or not all(math.isfinite(t) and t > 0 for t in refs):
         raise ValueError(f"Invalid reference timings for {split}")
     mean_ref = sum(refs) / total
+    blobs = data.get("_blobs")
+    w_blob = data.get("_warmup_blob")
     try:
         # Allow one untimed JIT/import warmup on a disjoint instance of the same size.
-        solver.solve(copy.deepcopy(data["warmup"][1]))
+        solver.solve(pickle.loads(w_blob) if w_blob is not None else copy.deepcopy(data["warmup"][1]))
     except Exception:
         return EvalResult(False, 0.0, 1.0, 0, total, 0.0, mean_ref,
                           error_type="runtime_error", error_msg=traceback.format_exc()[-1400:])
@@ -301,19 +318,23 @@ def _evaluate_split(task, solver, data: dict[str, Any]) -> EvalResult:
     times, speedups = [], []
     error_type = error_msg = ""
     for idx, ((seed, problem), ref_ms) in enumerate(zip(problems, refs)):
+        blob = blobs[idx] if blobs is not None else None
         try:
-            output, ms = _time_callable(solver.solve, problem)
-            if not task.is_solution(copy.deepcopy(problem), output):
-                if not error_type:
-                    error_type = "verification_failed"
-                    error_msg = f"Failed task.is_solution on {split} #{idx} (seed={seed}) type={type(output).__name__}"
-                continue
+            inp = pickle.loads(blob) if blob is not None else copy.deepcopy(problem)
+            t0 = time.perf_counter_ns()
+            output = solver.solve(inp)
+            ms = max((time.perf_counter_ns() - t0) / 1e6, 1e-4)
+            ver_inp = pickle.loads(blob) if blob is not None else copy.deepcopy(problem)
+            if not task.is_solution(ver_inp, output):
+                error_type = "verification_failed"
+                error_msg = f"Failed task.is_solution on {split} #{idx} (seed={seed}) type={type(output).__name__}"
+                break
             times.append(ms)
             speedups.append(ref_ms / ms)
         except Exception:
-            if not error_type:
-                error_type = "runtime_error"
-                error_msg = f"Exception on {split} #{idx}:\n{traceback.format_exc()[-1000:]}"
+            error_type = "runtime_error"
+            error_msg = f"Exception on {split} #{idx}:\n{traceback.format_exc()[-1000:]}"
+            break
 
     valid = len(times) == total
     speedup = sum(refs) / sum(times) if valid else 0.0
@@ -322,33 +343,50 @@ def _evaluate_split(task, solver, data: dict[str, Any]) -> EvalResult:
                       error_type=error_type, error_msg=error_msg, per_instance_speedups=speedups)
 
 
-_WORKER = r'''
-import importlib.util, json, os, pickle, sys, time, traceback
+_AT_ENGINE = r'''
+import importlib.util, os, pickle, sys, time, traceback
 from pathlib import Path
+
+def init_server(args):
+    sys.path.insert(0, args["src_dir"])
+    from swarm_diversity.benchmarks.algotune import EvalResult, _evaluate_split, _pin_single_core, load_algotune_task
+    _pin_single_core(args.get("core_id", 0))
+    task, _, _ = load_algotune_task(args["task_name"])
+    with open(args["split_cache_path"], "rb") as f:
+        data = pickle.load(f)
+    if data["task_name"] != args["task_name"] or data["split"] != args["split"] or len(data["problems"]) != args["count"]:
+        raise ValueError("Mismatched AlgoTune split cache")
+    # Pre-serialize defensive copy blobs once in the warm parent so forked children
+    # reconstruct clean inputs via C pickle.loads (6x+ faster than copy.deepcopy).
+    try:
+        data["_warmup_blob"] = pickle.dumps(data["warmup"][1], protocol=pickle.HIGHEST_PROTOCOL)
+        data["_blobs"] = [pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL) for _, p in data["problems"]]
+    except Exception:
+        pass
+    return {"task": task, "data": data, "count": args["count"], "EvalResult": EvalResult, "_evaluate_split": _evaluate_split}
+
+def handle_request(pl, ctx):
+    t0_w = time.perf_counter()
+    wd = Path(pl["workdir"]); sys.path.insert(0, str(wd)); os.chdir(wd)
+    sp = wd / "solver.py"; sp.write_text(pl["solver_code"], encoding="utf-8")
+    try:
+        spec = importlib.util.spec_from_file_location("candidate_solver", sp)
+        mod = importlib.util.module_from_spec(spec); sys.modules["candidate_solver"] = mod; spec.loader.exec_module(mod)
+        solver = mod.Solver()
+    except Exception:
+        result = ctx["EvalResult"](False, 0.0, 1.0, 0, ctx["count"], 0.0, 0.0, compile_ok=False,
+                                   error_type="import_or_init_error", error_msg=traceback.format_exc()[-1400:])
+    else:
+        result = ctx["_evaluate_split"](ctx["task"], solver, ctx["data"])
+    result.eval_wall_s = time.perf_counter() - t0_w
+    return result.to_dict()
+'''
+
+_WORKER = _AT_ENGINE + r'''
+import json
 pl = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-out_p = Path(sys.argv[2])
-sys.path.insert(0, pl["src_dir"])
-from swarm_diversity.benchmarks.algotune import EvalResult, _evaluate_split, _pin_single_core, load_algotune_task
-_pin_single_core(pl.get("core_id", 0))
-t0_w = time.perf_counter()
-task, _, _ = load_algotune_task(pl["task_name"])
-with open(pl["split_cache_path"], "rb") as f:
-    data = pickle.load(f)
-if data["task_name"] != pl["task_name"] or data["split"] != pl["split"] or len(data["problems"]) != pl["count"]:
-    raise ValueError("Mismatched AlgoTune split cache")
-wd = Path(pl["workdir"]); sys.path.insert(0, str(wd)); os.chdir(wd)
-sp = wd / "solver.py"; sp.write_text(pl["solver_code"], encoding="utf-8")
-try:
-    spec = importlib.util.spec_from_file_location("candidate_solver", sp)
-    mod = importlib.util.module_from_spec(spec); sys.modules["candidate_solver"] = mod; spec.loader.exec_module(mod)
-    solver = mod.Solver()
-except Exception:
-    result = EvalResult(False, 0.0, 1.0, 0, pl["count"], 0.0, 0.0, compile_ok=False,
-                        error_type="import_or_init_error", error_msg=traceback.format_exc()[-1400:])
-else:
-    result = _evaluate_split(task, solver, data)
-result.eval_wall_s = time.perf_counter() - t0_w
-out_p.write_text(json.dumps(result.to_dict()), encoding="utf-8")
+ctx = init_server(pl)
+Path(sys.argv[2]).write_text(json.dumps(handle_request(pl, ctx)), encoding="utf-8")
 '''
 
 
@@ -366,15 +404,44 @@ def evaluate_solver(
         ok, so, cerr = precompile_cython(cython_code)
         if not ok:
             return EvalResult(False, 0.0, 1.0, 0, 0, 0.0, 0.0, compile_ok=False, error_type="cython_compile_error", error_msg=cerr)
-    td = Path(tempfile.mkdtemp(prefix=f"at_{task_name}_"))
+    so_tag = so.name if (so is not None and so.exists()) else ""
+    ckey = f"{_TIMING_PROTOCOL}:{scp.resolve()}:{core_id}:{so_tag}:{solver_code}\0{cython_code}"
+    if (cached := _AT_CACHE.get(ckey)) is not None:
+        return EvalResult(**cached)
+
+    tmp_base = fast_temp_dir("swarm_at")
+    td = Path(tempfile.mkdtemp(prefix=f"at_{task_name}_", dir=tmp_base))
     try:
         wd = td / "work"; wd.mkdir()
         if so is not None and so.exists():
-            shutil.copy2(so, wd / "_fast_ext.so")
+            try:
+                os.symlink(so.resolve(), wd / "_fast_ext.so")
+            except OSError:
+                shutil.copy2(so, wd / "_fast_ext.so")
+        src_dir = str(Path(__file__).resolve().parents[2])
+        if ForkWorkerPool.enabled():
+            init_args = {
+                "src_dir": src_dir, "task_name": task_name, "split_cache_path": str(scp),
+                "split": split, "count": count, "core_id": core_id,
+            }
+            t0 = time.perf_counter()
+            resp = _AT_POOL.evaluate(
+                ("algotune", task_name, str(scp.resolve()), split, core_id),
+                _AT_ENGINE, init_args, {"workdir": str(wd), "solver_code": solver_code}, timeout=timeout_s,
+            )
+            if resp.get("timeout"):
+                return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, True, "timeout", f"Timeout >{timeout_s:.0f}s", eval_wall_s=time.perf_counter() - t0)
+            if not resp.get("ok"):
+                return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, False, "subprocess_crash", str(resp.get("error", "crash"))[-1200:], eval_wall_s=time.perf_counter() - t0)
+            res_dict = resp["result"]
+            if res_dict.get("error_type") not in ("timeout", "subprocess_crash"):
+                _AT_CACHE.put(ckey, res_dict)
+            return EvalResult(**res_dict)
+
         wp, pp, rp = td / "w.py", td / "p.json", td / "r.json"
         wp.write_text(_WORKER, encoding="utf-8")
         pp.write_text(json.dumps({
-            "src_dir": str(Path(__file__).resolve().parents[2]), "task_name": task_name, "workdir": str(wd),
+            "src_dir": src_dir, "task_name": task_name, "workdir": str(wd),
             "split_cache_path": str(scp), "split": split, "count": count, "core_id": core_id, "solver_code": solver_code,
         }), encoding="utf-8")
         t0 = time.perf_counter()
@@ -382,7 +449,10 @@ def evaluate_solver(
         if to:
             return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, True, "timeout", f"Timeout >{timeout_s:.0f}s", eval_wall_s=time.perf_counter() - t0)
         if not rc and rp.exists():
-            return EvalResult(**json.loads(rp.read_text(encoding="utf-8")))
+            res_dict = json.loads(rp.read_text(encoding="utf-8"))
+            if res_dict.get("error_type") not in ("timeout", "subprocess_crash"):
+                _AT_CACHE.put(ckey, res_dict)
+            return EvalResult(**res_dict)
         return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, False, "subprocess_crash", (err or out or f"rc={rc}")[-1200:], eval_wall_s=time.perf_counter() - t0)
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -425,42 +495,62 @@ class AlgoTuneAdapter:
     def turn_suffix(self) -> str:
         return ""
 
-    async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
-        parsed = [(a, round_models[a], r, *extract_python_and_cython(r.content)) for a, r in enumerate(resps)]
-        cy_keys = [cy if (py and cy) else "" for _, _, _, py, cy in parsed]
-        cy_res = await eval_unique_async(cy_keys, lambda cy: asyncio.to_thread(precompile_cython, cy) if cy else asyncio.sleep(0, result=(True, None, "")))
-        steps = []
-        for (a, mid, r, py, cy), (cy_ok, cy_so, cy_err) in zip(parsed, cy_res):
-            meta = parse_swarm_metadata(r.content, has_code=bool(py))
-            if not py:
-                valid, sp, err, sline = False, 1.0, r.error or "No code (coordinate_only)", ""
-            elif not cy_ok:
+    async def _eval_candidate(self, py: str, cy: str, cy_so: Path | None) -> EvalResult:
+        ck = (self.task_name, hashlib.sha256(f"{self.dev_repeats}:{self.cpu_core}:{py}\0{cy}".encode()).hexdigest()[:24])
+        ev = self.dev_cache.get(ck)
+        if ev is not None:
+            self.dev_cache.move_to_end(ck)
+            return ev
+        async with self.eval_lock:
+            ev = self.dev_cache.get(ck)
+            if ev is None:
+                ev = await asyncio.to_thread(evaluate_solver, self.task_name, py, "" if cy_so else cy, "dev", self.dev_repeats, self.cpu_core, 45.0, self.cache_dir, cy_so)
+                self.dev_cache[ck] = ev
+                self.dev_cache.move_to_end(ck)
+                if len(self.dev_cache) > 2048:
+                    self.dev_cache.popitem(last=False)
+        return ev
+
+    async def eval_one(self, round_idx: int, agent_idx: int, mid: str, r: LLMResponse, inflight: dict[Any, asyncio.Task]) -> dict[str, Any]:
+        py, cy = extract_python_and_cython(r.content)
+        meta = parse_swarm_metadata(r.content, has_code=bool(py))
+        if not py:
+            valid, sp, err, sline = False, 1.0, r.error or "No code (coordinate_only)", ""
+        else:
+            cy_ok, cy_so, cy_err = True, None, ""
+            if cy:
+                ck_cy = ("cy", cy)
+                t_cy = inflight.get(ck_cy)
+                if t_cy is None:
+                    t_cy = asyncio.create_task(asyncio.to_thread(precompile_cython, cy))
+                    inflight[ck_cy] = t_cy
+                cy_ok, cy_so, cy_err = await t_cy
+            if not cy_ok:
                 valid, sp, err, sline = False, 1.0, cy_err, ""
             else:
-                ck = (self.task_name, hashlib.sha256(f"{self.dev_repeats}:{self.cpu_core}:{py}\0{cy}".encode()).hexdigest()[:24])
-                ev = self.dev_cache.get(ck)
-                if ev is not None:
-                    self.dev_cache.move_to_end(ck)
-                else:
-                    async with self.eval_lock:
-                        ev = self.dev_cache.get(ck)
-                        if ev is None:
-                            ev = await asyncio.to_thread(evaluate_solver, self.task_name, py, "" if cy_so else cy, "dev", self.dev_repeats, self.cpu_core, 45.0, self.cache_dir, cy_so)
-                            self.dev_cache[ck] = ev
-                            self.dev_cache.move_to_end(ck)
-                            if len(self.dev_cache) > 2048:
-                                self.dev_cache.popitem(last=False)
+                ck_ev = ("ev", py, cy)
+                t_ev = inflight.get(ck_ev)
+                if t_ev is None:
+                    t_ev = asyncio.create_task(self._eval_candidate(py, cy, cy_so))
+                    inflight[ck_ev] = t_ev
+                ev = await t_ev
                 valid, sp = bool(ev.valid), float(ev.speedup) if (ev.valid and math.isfinite(ev.speedup)) else 1.0
                 err, sline = r.error or ev.error_msg, f"cython={'yes' if cy else 'no'}" if valid else ""
-            steps.append({
-                "round_idx": round_idx, "agent_idx": a, "model_short_id": mid, "action": meta.action,
-                "parent_agents": meta.parent_agents, "raw_parents": meta.raw_parents, "board_note": meta.board_note,
-                "code": py, "cython_code": cy, "dev_valid": valid, "dev_speedup": sp, "error": err[:260],
-                "summary_line": sline, "estimated_usd": r.estimated_usd, "prompt_tokens": r.prompt_tokens,
-                "completion_tokens": r.completion_tokens, "reasoning_tokens": r.reasoning_tokens,
-                "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
-            })
-        return steps
+        return {
+            "round_idx": round_idx, "agent_idx": agent_idx, "model_short_id": mid, "action": meta.action,
+            "parent_agents": meta.parent_agents, "raw_parents": meta.raw_parents, "board_note": meta.board_note,
+            "code": py, "cython_code": cy, "dev_valid": valid, "dev_speedup": sp, "error": err[:260],
+            "summary_line": sline, "estimated_usd": r.estimated_usd, "prompt_tokens": r.prompt_tokens,
+            "completion_tokens": r.completion_tokens, "reasoning_tokens": r.reasoning_tokens,
+            "cached_tokens": r.cached_tokens, "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
+        }
+
+    async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
+        inflight: dict[Any, asyncio.Task] = {}
+        return list(await asyncio.gather(*(
+            self.eval_one(round_idx, a, mid, r, inflight)
+            for a, (mid, r) in enumerate(zip(round_models, resps))
+        )))
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         tv, ts, ov, os_ = False, 1.0, False, 1.0

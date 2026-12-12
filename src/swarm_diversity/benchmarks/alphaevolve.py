@@ -5,14 +5,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import os
 import sys
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
-    SINGLE_THREAD_BLAS_ENV,
+    candidate_env,
     run_subprocess_pgrp,
 )
 
@@ -244,7 +243,7 @@ def evaluate_alphaevolve(task_name: str, code: str, eval_sealed: bool = False, t
     to, rc, out, err = run_subprocess_pgrp(
         [sys.executable, "-c", _WORKER],
         input_text=json.dumps({"task_name": task_name, "code": code, "dev_n": sp.dev_n, "ood_n": sp.ood_n, "eval_sealed": eval_sealed}),
-        timeout=eff_t, env={**os.environ, **SINGLE_THREAD_BLAS_ENV},
+        timeout=eff_t, env=candidate_env(),
     )
     if to:
         return AEEvalResult(False, 0.0, error=f"Timeout (>{eff_t:.0f}s)")

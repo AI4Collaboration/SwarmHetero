@@ -15,6 +15,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -32,31 +33,44 @@ SINGLE_THREAD_BLAS_ENV: dict[str, str] = {
 }
 
 
+def candidate_env() -> dict[str, str]:
+    """Keep client credentials and proxy settings out of child environments.
+
+    This is not a sandbox. Run generated programs on isolated workers.
+    """
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1",
+        **SINGLE_THREAD_BLAS_ENV,
+    }
+
+
 def acquire_runner_lock(out_dir: Path, label: str) -> IO[str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     fp = open(out_dir / ".runner.lock", "w", encoding="utf-8")
     try:
         fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        fp.close()
         print(f"[{label}] {out_dir} is already locked by another process; exiting.", flush=True)
         sys.exit(1)
     return fp
 
 
 def iter_jsonl_records(path: Path) -> Iterable[dict[str, Any]]:
-    try:
-        if not path.exists():
-            return
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    try:
-                        yield json.loads(line)
-                    except Exception:
-                        continue
-    except OSError:
+    """Missing sources are normal; silently dropping corrupt runs is not."""
+    if not path.exists():
         return
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as f:
+        for num, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid record at {path}:{num}; repair before resuming") from exc
 
 
 def load_completed_keys(out_dir: Path, task_key: str) -> set[tuple[str, str]]:
@@ -72,25 +86,28 @@ def count_transport_errors(rec: dict[str, Any]) -> int:
     return sum(
         1 for s in rec.get("steps", [])
         if s.get("finish_reason") in ("error", "http_error")
-        or (s.get("completion_tokens", 0) == 0 and s.get("estimated_usd", 0.0) == 0.0)
+        or (not s.get("code") and not s.get("board_note") and
+            s.get("completion_tokens") == 0 and s.get("estimated_usd") == 0.0)
     )
 
 
 def write_deterministic_gz(out_gz: Path, records: Iterable[dict[str, Any]]) -> bool:
-    payload = "".join(json.dumps(r) + "\n" for r in records).encode("utf-8")
-    if out_gz.exists():
-        try:
-            with gzip.open(out_gz, "rb") as f:
-                if f.read() == payload:
-                    return False
-        except OSError:
-            pass
+    """Stream to a temporary file; do not hold a second copy of the dataset in RAM."""
+    import filecmp
     out_gz.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_gz.with_suffix(f".{os.getpid()}.tmp.gz")
-    with open(tmp, "wb") as raw_f, gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_f, mtime=0) as gz:
-        gz.write(payload)
-    os.replace(tmp, out_gz)
-    return True
+    with tempfile.NamedTemporaryFile(dir=out_gz.parent, delete=False) as raw_f:
+        tmp = Path(raw_f.name)
+        try:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_f, mtime=0) as gz:
+                for record in records:
+                    gz.write((json.dumps(record) + "\n").encode())
+            raw_f.flush()
+            if out_gz.exists() and filecmp.cmp(tmp, out_gz, shallow=False):
+                return False
+            os.replace(tmp, out_gz)
+            return True
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def compress_run_dir_deterministic(out_dir: Path, task_key: str) -> Path | None:
@@ -245,7 +262,8 @@ def effective_channel_count(feature_bags: Sequence[Counter[str]]) -> tuple[float
     M[good] /= norms[good, None]
     if not np.all(good):
         M[~good, 0] = 1.0
-    G = 0.5 * (M @ M.T + (M @ M.T).T)
+    G = M @ M.T
+    G = 0.5 * (G + G.T)
     tr = float(np.trace(G))
     if tr <= 1e-12:
         return 1.0, 1.0
@@ -383,7 +401,8 @@ def compute_emergent_swarm_metrics(
     notes = [s["board_note"] for s in steps if s.get("board_note")]
     rids = sorted({int(s["round_idx"]) for s in steps})
     k_by_r = {f"k_valid_r{r}": effective_channel_count([fc[i] for i in v_i if int(steps[i]["round_idx"]) == r])[0] for r in rids}
-    rho_persist = (k_by_r[f"k_valid_r{rids[-1]}"] / k_by_r[f"k_valid_r{rids[0]}"]) if (len(rids) >= 2 and k_by_r.get(f"k_valid_r{rids[0]}", 0.0) > 0) else 0.0
+    initial = k_by_r.get("k_valid_r1", 0.0)
+    rho_persist = k_by_r[f"k_valid_r{rids[-1]}"] / initial if len(rids) >= 2 and initial else None
 
     r2 = [(i, s) for i, s in enumerate(steps) if int(s["round_idx"]) >= 2]
     pm = xfm = fp = xfp = hyb = r2c = 0
@@ -398,11 +417,11 @@ def compute_emergent_swarm_metrics(
             r2c += 1
             priors = [(_cosine_bag(fc[i], fc[j]), int(steps[j]["agent_idx"]), fam(steps[j])) for j in v_i if int(steps[j]["round_idx"]) < int(s["round_idx"])]
             if priors:
-                sims = sorted(priors, reverse=True)
-                if sims[0][0] >= 0.65 and (sims[0][1] != ai or (relay and sims[0][2] != fi)):
+                sim, peer, family = max(priors)
+                if sim >= 0.65 and (peer != ai or (relay and family != fi)):
                     fp += 1
-                    xfp += int(sims[0][2] != fi)
-                hyb += int(len({a for sv, a, _ in sims if sv >= 0.60}) >= 2)
+                    xfp += int(family != fi)
+                hyb += int(len({a for sv, a, _ in priors if sv >= 0.60}) >= 2)
 
     cfp = cxf = False
     if best_step and best_step.get("code") and int(best_step.get("round_idx", 1)) >= 2:
@@ -419,7 +438,7 @@ def compute_emergent_swarm_metrics(
         "k_star_ast_valid": effective_channel_count([fc[i] for i in v_i])[0],
         "k_star_ast_invalid": effective_channel_count([fc[i] for i in iv_i])[0],
         "k_star_notes": effective_channel_count([extract_text_features(t) for t in notes])[0],
-        "rho_persist": float(rho_persist),
+        "rho_persist": rho_persist,
         **k_by_r,
         "valid_code_rate": len(v_i) / max(len(c_i), 1), "n_code_steps": len(c_i), "n_chat_only_steps": len(steps) - len(c_i),
         "note_rate": len(notes) / max(len(steps), 1), "mean_note_words": sum(len(n.split()) for n in notes) / max(len(notes), 1),

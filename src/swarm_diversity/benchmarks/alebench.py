@@ -28,19 +28,18 @@ import numpy as np
 
 from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ConditionSpec
-from swarm_diversity.swarm import eval_unique_async, extract_cpp_features, parse_swarm_metadata
+from swarm_diversity.swarm import candidate_env, eval_unique_async, extract_cpp_features, parse_swarm_metadata
 
 CACHE_DIR = Path("/tmp/bmk_cache/ale_bench")
 HF_BASE_URL = "https://huggingface.co/datasets/SakanaAI/ALE-Bench/resolve/main"
 PUB_CACHE_DIR, PRIV_CACHE_DIR, BIN_CACHE_DIR = CACHE_DIR / "pub_eval_cache", CACHE_DIR / "priv_eval_cache", CACHE_DIR / "bin_cache"
-for _d in (PUB_CACHE_DIR, PRIV_CACHE_DIR, BIN_CACHE_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
 
 ALLOW_NON_AC_PRIV = {"ahc001", "ahc003", "ahc008", "ahc011", "ahc013", "ahc014", "ahc016", "ahc017", "ahc018", "ahc019", "ahc022", "ahc023", "ahc025", "ahc027", "ahc029", "ahc030", "ahc031", "ahc033", "ahc036", "ahc038", "ahc040", "ahc043", "ahc045", "ahc048", "ahc051", "awtf2025heuristic", "future-contest-2022-qual"}
 ALLOW_NON_AC_PUB = {"ahc016", "ahc017", "ahc018", "ahc019", "ahc022", "ahc025", "ahc027", "ahc029", "ahc030", "ahc031", "ahc033", "ahc036", "ahc038", "ahc040", "ahc043", "ahc045"}
 ALE_LITE_10 = {"ahc008", "ahc011", "ahc015", "ahc016", "ahc024", "ahc025", "ahc026", "ahc027", "ahc039", "ahc046"}
 
-_CORES = [int(x) for x in os.environ.get("ALE_CORES", "").split(",") if x.strip().isdigit()] or list(range(max(1, os.cpu_count() or 4)))
+_AVAILABLE = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 1))
+_CORES = sorted({int(x) for x in os.environ.get("ALE_CORES", "").split(",") if x.strip().isdigit()}) or _AVAILABLE
 _CORE_Q: "queue.Queue[int]" = queue.Queue()
 for _c in _CORES:
     _CORE_Q.put(_c)
@@ -193,10 +192,13 @@ def _gen_cases(gen_bin: Path, seeds: list[int], out_dir: Path) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sf = out_dir / "seeds.txt"; sf.write_text("\n".join(map(str, seeds)) + "\n", encoding="utf-8")
     wd = out_dir / "_gen_tmp"; wd.mkdir(exist_ok=True)
-    r = subprocess.run([str(gen_bin.resolve()), str(sf.resolve())], cwd=wd, capture_output=True, text=True, timeout=180)
+    r = subprocess.run([str(gen_bin.resolve()), str(sf.resolve())], cwd=wd, capture_output=True, text=True, timeout=180, env=candidate_env())
     if r.returncode != 0:
         raise RuntimeError(f"gen failed: {r.stderr[-300:]}")
-    for i, gf in enumerate(sorted((wd / "in").glob("*.txt"))):
+    generated = sorted((wd / "in").glob("*.txt"))
+    if len(generated) != len(seeds):
+        raise RuntimeError(f"Expected {len(seeds)} cases; generated {len(generated)}")
+    for i, gf in enumerate(generated):
         gf.rename(out_dir / f"{i:04d}.txt")
     shutil.rmtree(wd, ignore_errors=True)
     return exp
@@ -292,7 +294,8 @@ def _run_case_pinned(prob: ALEProblem, sol_bin: Path, idx: int, in_f: Path) -> C
                 pass
         def _exec(cmd: list[str], fin, fout, to: float) -> tuple[bool, int, bytes, float]:
             t0 = time.perf_counter()
-            p = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=subprocess.PIPE, start_new_session=True, preexec_fn=_pre)
+            p = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=subprocess.PIPE,
+                                 start_new_session=True, preexec_fn=_pre, env=candidate_env())
             try:
                 _, eb = p.communicate(timeout=to)
                 return False, int(p.returncode or 0), eb or b"", time.perf_counter() - t0
@@ -316,7 +319,7 @@ def _run_case_pinned(prob: ALEProblem, sol_bin: Path, idx: int, in_f: Path) -> C
                     return CaseEval(idx, False, "TLE", 0, dt, f"Exceeded TL {tl:.1f}s")
                 if rc != 0:
                     return CaseEval(idx, False, "RE", 0, dt, f"Exit {rc}: {eb.decode('utf-8', 'replace')[-160:].strip()}")
-                j = subprocess.run([str(prob.tester_bin), str(in_f), str(op)], capture_output=True, text=True, timeout=15.0)
+                j = subprocess.run([str(prob.tester_bin), str(in_f), str(op)], capture_output=True, text=True, timeout=15.0, env=candidate_env())
                 sc, msg = _parse_score(j.stderr, j.stdout)
                 return CaseEval(idx, True, "AC", sc, dt, "") if (j.returncode == 0 and sc and sc > 0) else CaseEval(idx, False, "WA", 0, dt, msg)
             finally:
@@ -335,6 +338,10 @@ def _run_case_pinned(prob: ALEProblem, sol_bin: Path, idx: int, in_f: Path) -> C
 
 class ALEEvaluator:
     def __init__(self, prob: ALEProblem, n_cores: int = 4) -> None:
+        if not set(_CORES).issubset(_AVAILABLE):
+            raise ValueError(f"ALE_CORES must be a subset of {_AVAILABLE}")
+        for directory in (PUB_CACHE_DIR, PRIV_CACHE_DIR, BIN_CACHE_DIR):
+            directory.mkdir(parents=True, exist_ok=True)
         self.prob = prob
         self.n_cores = max(1, min(n_cores, len(_CORES)))
 
@@ -345,15 +352,14 @@ class ALEEvaluator:
             return cb, ""
         with tempfile.TemporaryDirectory(prefix=f"ale_{h[:8]}_") as td:
             src = Path(td) / "sol.cpp"; src.write_text(code, encoding="utf-8")
-            tmp = BIN_CACHE_DIR / f"sol_{h}.{os.getpid()}.{time.time_ns()%100000}.tmp"
+            tmp = BIN_CACHE_DIR / f"sol_{h}.{Path(td).name}.tmp"
             try:
-                r = subprocess.run(["g++", "-O2", "-std=gnu++20", "-march=native", "-pipe", "-o", str(tmp), str(src)], capture_output=True, text=True, timeout=30.0)
+                r = subprocess.run(["g++", "-O2", "-std=gnu++20", "-march=native", "-pipe", "-o", str(tmp), str(src)], capture_output=True, text=True, timeout=30.0, env=candidate_env())
             except subprocess.TimeoutExpired:
                 tmp.unlink(missing_ok=True); return None, "Compile timeout (>30s)"
             if r.returncode != 0:
                 tmp.unlink(missing_ok=True); return None, (r.stderr or r.stdout)[-400:].strip()
-            try: os.replace(tmp, cb)
-            except OSError: tmp.unlink(missing_ok=True)
+            os.replace(tmp, cb)
             return cb, ""
 
     def _eval_split(self, code: str, private: bool) -> ALEEvalResult:
@@ -361,7 +367,9 @@ class ALEEvaluator:
         cf = (PRIV_CACHE_DIR if private else PUB_CACHE_DIR) / f"{self.prob.problem_id}_{hashlib.sha256(tag.encode('utf-8')).hexdigest()[:24]}.json"
         if cf.exists():
             try:
-                return ALEEvalResult(**json.loads(cf.read_text(encoding="utf-8")))
+                cached = json.loads(cf.read_text(encoding="utf-8"))
+                cached["cases"] = [CaseEval(**case) for case in cached.get("cases", [])]
+                return ALEEvalResult(**cached)
             except Exception:
                 pass
         files = self.prob.priv_case_files if private else self.prob.pub_case_files
@@ -369,7 +377,13 @@ class ALEEvaluator:
         if sb is None:
             lr = self.prob.standings.n_humans
             return ALEEvalResult(False, False, 0, len(files), 0, 0.0, 0.0, 0.0, cerr, private_rank=lr if private else None, private_performance=self.prob.rank_perf.get_performance(lr) if private else None)
-        cases = [f.result() for f in [_CASE_POOL.submit(_run_case_pinned, self.prob, sb, i, fp) for i, fp in enumerate(files)]]
+        # Keep a bounded window: one private evaluation must not queue hundreds
+        # of cases ahead of the public checks needed for the next LLM round.
+        cases = []
+        for start in range(0, len(files), self.n_cores):
+            batch = [_CASE_POOL.submit(_run_case_pinned, self.prob, sb, i, files[i])
+                     for i in range(start, min(start + self.n_cores, len(files)))]
+            cases.extend(f.result() for f in batch)
         acs = [c for c in cases if c.ac]
         sc_list = [c.score for c in acs]
         if private:
@@ -387,10 +401,11 @@ class ALEEvaluator:
             ov = 0 if (not self.prob.allow_non_ac_public and not all_ac) else sum(sc_list)
             res = ALEEvalResult(True, all_ac, len(acs), len(cases), ov, float(np.mean(sc_list)) if sc_list else 0.0, float(np.mean([c.elapsed_s for c in cases])), float(np.max([c.elapsed_s for c in cases])), cases=cases)
         try:
-            tmp = cf.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({k: v for k, v in asdict(res).items() if k != "cases"}), encoding="utf-8")
+            with tempfile.NamedTemporaryFile("w", dir=cf.parent, delete=False) as handle:
+                tmp = Path(handle.name)
+                json.dump(asdict(res), handle)
             os.replace(tmp, cf)
-        except Exception:
+        except OSError:
             pass
         return res
 

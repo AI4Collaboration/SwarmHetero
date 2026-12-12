@@ -18,7 +18,7 @@ from typing import Any
 
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
-    SINGLE_THREAD_BLAS_ENV,
+    candidate_env,
     run_subprocess_pgrp,
 )
 
@@ -244,7 +244,7 @@ def evaluate_adrs(task_name: str, code: str, eval_sealed: bool = False, timeout_
     to, rc, out, err = run_subprocess_pgrp(
         [sys.executable, "-c", _WORKER],
         input_text=json.dumps({"task_name": task_name, "code": code, "eval_sealed": eval_sealed, "adrs_cache": str(ADRS_CACHE)}),
-        timeout=timeout_s, env={**os.environ, **SINGLE_THREAD_BLAS_ENV},
+        timeout=timeout_s, env=candidate_env(),
     )
     if to:
         return ADRSEvalResult(False, 0.0, error=f"Timeout (>{timeout_s:.0f}s)")

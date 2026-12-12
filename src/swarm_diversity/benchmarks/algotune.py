@@ -14,12 +14,12 @@ import os
 import pickle
 import re
 import shutil
-import subprocess
 import sys
 import sysconfig
 import tempfile
 import threading
 import time
+import traceback
 import types
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
@@ -30,6 +30,7 @@ from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ALGOTUNE_TASKS_DIR, ConditionSpec, RESULTS_DIR, TASKS_BY_NAME, TaskSpec
 from swarm_diversity.swarm import (
     SINGLE_THREAD_BLAS_ENV,
+    candidate_env,
     eval_unique_async,
     extract_ast_features,
     parse_swarm_metadata,
@@ -38,6 +39,7 @@ from swarm_diversity.swarm import (
 
 CYTHON_SO_CACHE_DIR = Path("/tmp/bmk_cache/cython_so_cache")
 _CYTHON_COMPILE_SEM = threading.Semaphore(max(1, min(2, os.cpu_count() or 2)))
+_TIMING_PROTOCOL = "fresh_v2"
 _RE_CY = re.compile(r"```(?:cython|pyx)\s*\n(.*?)```", flags=re.S | re.I)
 _RE_PY = re.compile(r"```(?:python|py)\s*\n(.*?)```", flags=re.S | re.I)
 
@@ -109,16 +111,12 @@ def _pin_single_core(core_id: int = 0) -> None:
         pass
 
 
-def _time_callable(fn, arg, repeats: int = 3, do_warmup: bool = True) -> tuple[Any, float]:
-    if do_warmup:
-        _ = fn(copy.deepcopy(arg))
-    best_ns, last = float("inf"), None
-    for _ in range(repeats):
-        inp = copy.deepcopy(arg)
-        t0 = time.perf_counter_ns()
-        last = fn(inp)
-        best_ns = min(best_ns, time.perf_counter_ns() - t0)
-    return last, best_ns / 1e6
+def _time_callable(fn, arg) -> tuple[Any, float]:
+    """Measure one solve, excluding the defensive copy and subsequent verification."""
+    inp = copy.deepcopy(arg)
+    t0 = time.perf_counter_ns()
+    output = fn(inp)
+    return output, max((time.perf_counter_ns() - t0) / 1e6, 1e-4)
 
 
 def verify_cython_toolchain() -> tuple[bool, str]:
@@ -130,68 +128,89 @@ def verify_cython_toolchain() -> tuple[bool, str]:
     return True, f"g++ + {inc / 'Python.h'}"
 
 
-def build_or_load_dataset_cache(task_spec: TaskSpec, cache_dir: Path | None = None, core_id: int = 0, ref_repeats: int = 4) -> Path:
-    cdir = cache_dir or (RESULTS_DIR / "cache")
+def _split_specs(sp: TaskSpec, repeats: int) -> dict[str, tuple[int, int, int]]:
+    # A repeat is another batch of independent inputs, never a retry on the same input.
+    if repeats < 1:
+        raise ValueError("AlgoTune repeats must be positive")
+    return {
+        "dev": (sp.n_base, sp.n_dev * repeats, sp.dev_seed_start),
+        "test": (sp.n_base, sp.n_test * repeats, sp.test_seed_start),
+        "ood": (sp.n_ood, sp.n_ood_eval * repeats, sp.ood_seed_start),
+    }
+
+
+def _split_path(cp: Path, split: str) -> Path:
+    return cp.with_name(f"{cp.stem}_{split}.pkl")
+
+
+def _write_dataset_cache(sp: TaskSpec, cp: Path, repeats: int) -> None:
+    task, desc, _ = load_algotune_task(sp.name)
+    splits = _split_specs(sp, repeats)
+    bundle = {"task_name": sp.name, "category": sp.category, "n_base": sp.n_base, "n_ood": sp.n_ood,
+              "description": desc, "timing_protocol": _TIMING_PROTOCOL}
+    seen: set[bytes] = set()
+
+    def fresh(n: int, seed: int) -> tuple[int, Any]:
+        # Different seeds can still yield identical problems (e.g. fixed special cases).
+        for _ in range(16):
+            problem = task.generate_problem(n, random_seed=seed)
+            digest = hashlib.sha256(pickle.dumps(problem, protocol=pickle.HIGHEST_PROTOCOL)).digest()
+            if digest not in seen:
+                seen.add(digest)
+                return seed, problem
+            seed += 1_000_003
+        raise RuntimeError(f"Cannot generate enough distinct problems for {sp.name}")
+
+    for split, (n, count, start) in splits.items():
+        warmup = fresh(n, start + 100_000)
+        task.solve(copy.deepcopy(warmup[1]))
+        problems, ref_ms = [], []
+        for i in range(count):
+            seed, problem = fresh(n, start + i)
+            output, ms = _time_callable(task.solve, problem)
+            if not task.is_solution(copy.deepcopy(problem), output):
+                raise RuntimeError(f"Reference failed on {sp.name} {split} seed={seed}")
+            problems.append((seed, problem))
+            ref_ms.append(ms)
+        bundle[split] = {"task_name": sp.name, "split": split, "n": n, "warmup": warmup,
+                         "problems": problems, "ref_ms": ref_ms}
+
+    # Publish the bundle last. A reader must never mistake a full bundle for a split.
+    with tempfile.TemporaryDirectory(dir=cp.parent) as td:
+        files = {_split_path(cp, s): bundle[s] for s in splits}
+        files[cp] = bundle
+        for path, data in files.items():
+            tmp = Path(td) / path.name
+            with tmp.open("wb") as f:
+                pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(path)
+
+
+def build_or_load_dataset_cache(task_spec: TaskSpec, cache_dir: Path | None = None, core_id: int = 0, ref_repeats: int = 1) -> Path:
+    cdir = (cache_dir or (RESULTS_DIR / "cache")).resolve()
     cdir.mkdir(parents=True, exist_ok=True)
-    cp = cdir / f"{task_spec.name}_n{task_spec.n_base}_ood{task_spec.n_ood}.pkl"
-    if cp.exists():
+    key = hashlib.sha256(json.dumps(asdict(task_spec), sort_keys=True).encode()).hexdigest()[:16]
+    cp = cdir / f"{task_spec.name}_{_TIMING_PROTOCOL}_{key}_r{ref_repeats}_c{core_id}.pkl"
+    paths = [cp, *(_split_path(cp, s) for s in _split_specs(task_spec, ref_repeats))]
+    if all(p.is_file() for p in paths):
         return cp
-    with open(cp.with_suffix(".lock"), "w", encoding="utf-8") as lfp:
+    with cp.with_suffix(".lock").open("a") as lfp:
         fcntl.flock(lfp.fileno(), fcntl.LOCK_EX)
-        if cp.exists():
+        if all(p.is_file() for p in paths):
             return cp
         script = f"""
-import copy, os, pickle, sys
+import sys
+from pathlib import Path
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
-from swarm_diversity.benchmarks.algotune import _pin_single_core, load_algotune_task, _time_callable
-from swarm_diversity.config import TASKS_BY_NAME
-_pin_single_core({core_id})
-sp = TASKS_BY_NAME[{task_spec.name!r}]
-task, desc, _ = load_algotune_task(sp.name)
-def mk(nv, cnt, s0, rep):
-    ps, ms = [], []
-    for i in range(cnt):
-        p = task.generate_problem(nv, random_seed=s0 + i)
-        sol, t = _time_callable(task.solve, p, repeats=rep, do_warmup=(i == 0))
-        if not task.is_solution(copy.deepcopy(p), sol): raise RuntimeError(f"Ref failed on {{sp.name}}")
-        ps.append((s0 + i, p)); ms.append(t)
-    return {{"n": nv, "problems": ps, "ref_ms": ms}}
-bundle = {{"task_name": sp.name, "category": sp.category, "n_base": sp.n_base, "n_ood": sp.n_ood, "description": desc,
-    "dev": mk(sp.n_base, sp.n_dev, sp.dev_seed_start, {ref_repeats}),
-    "test": mk(sp.n_base, sp.n_test, sp.test_seed_start, {ref_repeats}),
-    "ood": mk(sp.n_ood, sp.n_ood_eval, sp.ood_seed_start, max(2, {ref_repeats} - 1))}}
-with open({str(cp)!r} + ".tmp", "wb") as f: pickle.dump(bundle, f)
-os.replace({str(cp)!r} + ".tmp", {str(cp)!r})
-for s in ("dev", "test", "ood"):
-    sp_p = {str(cp.parent)!r} + "/" + {cp.stem!r} + f"_{{s}}.pkl"
-    with open(sp_p + ".tmp", "wb") as fo: pickle.dump(bundle[s], fo, protocol=pickle.HIGHEST_PROTOCOL)
-    os.replace(sp_p + ".tmp", sp_p)
+from swarm_diversity.benchmarks.algotune import _pin_single_core, _write_dataset_cache
+from swarm_diversity.config import TaskSpec
+_pin_single_core({core_id!r})
+_write_dataset_cache(TaskSpec(**{asdict(task_spec)!r}), Path({str(cp)!r}), {ref_repeats!r})
 """
-        env = {**os.environ, **SINGLE_THREAD_BLAS_ENV}
-        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300, env=env)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Dataset cache build failed for {task_spec.name}:\n{proc.stderr[-800:]}")
+        timeout, rc, _, err = run_subprocess_pgrp([sys.executable, "-c", script], timeout=300, env=candidate_env())
+        if timeout or rc or not all(p.is_file() for p in paths):
+            raise RuntimeError(f"Dataset cache build failed for {task_spec.name}:\n{'timeout' if timeout else err[-800:]}")
     return cp
-
-
-def _ensure_split_cache(cp: Path, split: str) -> Path:
-    sp_p = cp.with_name(f"{cp.stem}_{split}.pkl")
-    if sp_p.exists():
-        return sp_p
-    try:
-        with open(cp, "rb") as f:
-            bundle = pickle.load(f)
-        for s in ("dev", "test", "ood"):
-            if s in bundle:
-                dst = cp.with_name(f"{cp.stem}_{s}.pkl")
-                if not dst.exists():
-                    tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-                    with open(tmp, "wb") as fo:
-                        pickle.dump(bundle[s], fo, protocol=pickle.HIGHEST_PROTOCOL)
-                    os.replace(tmp, dst)
-    except Exception:
-        return cp
-    return sp_p if sp_p.exists() else cp
 
 
 def precompile_cython(cython_code: str, timeout_s: float = 90.0) -> tuple[bool, Path | None, str]:
@@ -200,35 +219,37 @@ def precompile_cython(cython_code: str, timeout_s: float = 90.0) -> tuple[bool, 
     low = cython_code.lower()
     use_cpp = any(t in low for t in ("// cpp", "language = c++", "language=c++", "libcpp", "cython.operator", 'cdef extern from "<', "cdef extern from '<", "std::"))
     clean = re.sub(r"(?m)^\s*//\s*cpp\b.*$", "# distutils: language = c++", cython_code)
-    dig = hashlib.sha256((("cpp:" if use_cpp else "c:") + clean).encode("utf-8")).hexdigest()[:24]
+    language = "c++" if use_cpp else "c"
+    dig = hashlib.sha256(f"{sysconfig.get_config_var('SOABI')}:{language}:{clean}".encode()).hexdigest()[:24]
     CYTHON_SO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = CYTHON_SO_CACHE_DIR / f"_fast_ext_{dig}.so"
     if cached.exists() and cached.stat().st_size > 1024:
         return True, cached, ""
-    with _CYTHON_COMPILE_SEM:
+    with cached.with_suffix(".lock").open("a") as lock, _CYTHON_COMPILE_SEM:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if cached.exists() and cached.stat().st_size > 1024:
             return True, cached, ""
-        td = Path(tempfile.mkdtemp(prefix=f"cy_{dig[:8]}_"))
+        td = Path(tempfile.mkdtemp(prefix=f"cy_{dig[:8]}_", dir=CYTHON_SO_CACHE_DIR))
         try:
             (td / "_fast_ext.pyx").write_text(clean, encoding="utf-8")
             args = ["-O3", "-march=native", "-ffast-math", "-pipe"] + (["-std=c++17"] if use_cpp else [])
             (td / "setup.py").write_text(
                 f"from setuptools import setup, Extension\nfrom Cython.Build import cythonize\nimport numpy as np\n"
-                f"setup(ext_modules=cythonize([Extension('_fast_ext', ['_fast_ext.pyx'], include_dirs=[np.get_include()], extra_compile_args={args!r}, language={'\"c++\"' if use_cpp else '\"c\"'})], compiler_directives={{'language_level': '3'}}))\n",
+                f"setup(ext_modules=cythonize([Extension('_fast_ext', ['_fast_ext.pyx'], include_dirs=[np.get_include()], extra_compile_args={args!r}, language={language!r})], compiler_directives={{'language_level': '3'}}))\n",
                 encoding="utf-8",
             )
-            p = subprocess.run([sys.executable, "setup.py", "build_ext", "--inplace"], cwd=str(td), capture_output=True, text=True, timeout=timeout_s)
-            if p.returncode != 0:
-                return False, None, (p.stderr or p.stdout)[-1200:]
+            timeout, rc, out, err = run_subprocess_pgrp(
+                [sys.executable, "setup.py", "build_ext", "--inplace"], cwd=td, timeout=timeout_s, env=candidate_env(),
+            )
+            if timeout:
+                return False, None, f"Cython compilation timed out (>{timeout_s:.0f}s)"
+            if rc:
+                return False, None, (err or out)[-1200:]
             sos = list(td.glob("_fast_ext*.so"))
             if not sos:
                 return False, None, "Cython build produced no _fast_ext*.so"
-            tmp = CYTHON_SO_CACHE_DIR / f"_fast_ext_{dig}.{os.getpid()}.tmp.so"
-            shutil.copy2(sos[0], tmp)
-            os.replace(tmp, cached)
+            sos[0].replace(cached)
             return True, cached, ""
-        except subprocess.TimeoutExpired:
-            return False, None, f"Cython compilation timed out (>{timeout_s:.0f}s)"
         except Exception as exc:
             return False, None, f"Cython compile exception: {type(exc).__name__}: {exc}"
         finally:
@@ -254,60 +275,82 @@ class EvalResult:
         return asdict(self)
 
 
+def _evaluate_split(task, solver, data: dict[str, Any]) -> EvalResult:
+    split, problems, refs = data["split"], data["problems"], data["ref_ms"]
+    total = len(problems)
+    if not total or len(refs) != total or not all(math.isfinite(t) and t > 0 for t in refs):
+        raise ValueError(f"Invalid reference timings for {split}")
+    mean_ref = sum(refs) / total
+    try:
+        # Allow one untimed JIT/import warmup on a disjoint instance of the same size.
+        solver.solve(copy.deepcopy(data["warmup"][1]))
+    except Exception:
+        return EvalResult(False, 0.0, 1.0, 0, total, 0.0, mean_ref,
+                          error_type="runtime_error", error_msg=traceback.format_exc()[-1400:])
+
+    times, speedups = [], []
+    error_type = error_msg = ""
+    for idx, ((seed, problem), ref_ms) in enumerate(zip(problems, refs)):
+        try:
+            output, ms = _time_callable(solver.solve, problem)
+            if not task.is_solution(copy.deepcopy(problem), output):
+                if not error_type:
+                    error_type = "verification_failed"
+                    error_msg = f"Failed task.is_solution on {split} #{idx} (seed={seed}) type={type(output).__name__}"
+                continue
+            times.append(ms)
+            speedups.append(ref_ms / ms)
+        except Exception:
+            if not error_type:
+                error_type = "runtime_error"
+                error_msg = f"Exception on {split} #{idx}:\n{traceback.format_exc()[-1000:]}"
+
+    valid = len(times) == total
+    speedup = sum(refs) / sum(times) if valid else 0.0
+    return EvalResult(valid, speedup, max(1.0, speedup), len(times), total,
+                      sum(times) / len(times) if times else 0.0, mean_ref,
+                      error_type=error_type, error_msg=error_msg, per_instance_speedups=speedups)
+
+
 _WORKER = r'''
-import copy, importlib.util, json, os, pickle, sys, time, traceback
+import importlib.util, json, os, pickle, sys, time, traceback
 from pathlib import Path
 pl = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_p = Path(sys.argv[2])
 sys.path.insert(0, pl["src_dir"])
-from swarm_diversity.benchmarks.algotune import _pin_single_core, load_algotune_task
+from swarm_diversity.benchmarks.algotune import EvalResult, _evaluate_split, _pin_single_core, load_algotune_task
 _pin_single_core(pl.get("core_id", 0))
-wd = Path(pl["workdir"]); sys.path.insert(0, str(wd)); os.chdir(wd)
 t0_w = time.perf_counter()
-def done(d): out_p.write_text(json.dumps(d), encoding="utf-8"); sys.exit(0)
+task, _, _ = load_algotune_task(pl["task_name"])
+with open(pl["split_cache_path"], "rb") as f:
+    data = pickle.load(f)
+if data["task_name"] != pl["task_name"] or data["split"] != pl["split"] or len(data["problems"]) != pl["count"]:
+    raise ValueError("Mismatched AlgoTune split cache")
+wd = Path(pl["workdir"]); sys.path.insert(0, str(wd)); os.chdir(wd)
 sp = wd / "solver.py"; sp.write_text(pl["solver_code"], encoding="utf-8")
 try:
     spec = importlib.util.spec_from_file_location("candidate_solver", sp)
     mod = importlib.util.module_from_spec(spec); sys.modules["candidate_solver"] = mod; spec.loader.exec_module(mod)
     solver = mod.Solver()
 except Exception:
-    done({"valid": False, "speedup": 0.0, "mercy_speedup": 1.0, "pass_count": 0, "total_count": 0, "mean_cand_ms": 0.0, "mean_ref_ms": 0.0, "compile_ok": False, "error_type": "import_or_init_error", "error_msg": traceback.format_exc()[-1400:], "per_instance_speedups": [], "eval_wall_s": time.perf_counter() - t0_w})
-task, _, _ = load_algotune_task(pl["task_name"])
-sc = pl.get("split_cache_path")
-split = pickle.load(open(sc, "rb")) if (sc and os.path.exists(sc)) else pickle.load(open(pl["cache_path"], "rb"))[pl["split"]]
-probs, refs, reps = split["problems"], split["ref_ms"], int(pl.get("repeats", 3))
-try:
-    _ = solver.solve(copy.deepcopy(probs[0][1]))
-except Exception:
-    done({"valid": False, "speedup": 0.0, "mercy_speedup": 1.0, "pass_count": 0, "total_count": len(probs), "mean_cand_ms": 0.0, "mean_ref_ms": sum(refs)/max(1,len(refs)), "compile_ok": True, "error_type": "runtime_error", "error_msg": traceback.format_exc()[-1400:], "per_instance_speedups": [], "eval_wall_s": time.perf_counter() - t0_w})
-ok_n, cms, sps, et, em = 0, [], [], "", ""
-for idx, ((seed, pr), rms) in enumerate(zip(probs, refs)):
-    try:
-        out = solver.solve(copy.deepcopy(pr))
-        if not bool(task.is_solution(copy.deepcopy(pr), out)):
-            if not et: et, em = "verification_failed", f"Failed task.is_solution on {pl['split']} #{idx} (seed={seed}) type={type(out).__name__}"
-            continue
-        ok_n += 1; bns = float("inf")
-        for _ in range(reps):
-            pc = copy.deepcopy(pr); t0 = time.perf_counter_ns(); _ = solver.solve(pc); dt = time.perf_counter_ns() - t0
-            bns = min(bns, dt)
-            if dt / 1e6 > max(1500.0, 12.0 * rms): break
-        cm = max(bns / 1e6, 1e-4); cms.append(cm); sps.append(rms / cm)
-    except Exception:
-        if not et: et, em = "runtime_error", f"Exception on {pl['split']} #{idx}:\n{traceback.format_exc()[-1000:]}"
-all_ok = ok_n == len(probs) and len(cms) == len(probs)
-sp_val = float(sum(refs) / sum(cms)) if (all_ok and sum(cms) > 0) else 0.0
-done({"valid": all_ok, "speedup": sp_val, "mercy_speedup": max(1.0, sp_val) if all_ok else 1.0, "pass_count": ok_n, "total_count": len(probs), "mean_cand_ms": sum(cms)/len(cms) if cms else 0.0, "mean_ref_ms": sum(refs)/max(1,len(refs)), "compile_ok": True, "error_type": et, "error_msg": em, "per_instance_speedups": sps, "eval_wall_s": time.perf_counter() - t0_w})
+    result = EvalResult(False, 0.0, 1.0, 0, pl["count"], 0.0, 0.0, compile_ok=False,
+                        error_type="import_or_init_error", error_msg=traceback.format_exc()[-1400:])
+else:
+    result = _evaluate_split(task, solver, data)
+result.eval_wall_s = time.perf_counter() - t0_w
+out_p.write_text(json.dumps(result.to_dict()), encoding="utf-8")
 '''
 
 
 def evaluate_solver(
-    task_name: str, solver_code: str, cython_code: str = "", split: str = "dev", repeats: int = 3,
+    task_name: str, solver_code: str, cython_code: str = "", split: str = "dev", repeats: int = 1,
     core_id: int = 0, timeout_s: float = 45.0, cache_dir: Path | None = None, precompiled_so: Path | None = None,
 ) -> EvalResult:
+    """Score `repeats` independent batches of the configured split, once per problem."""
     spec = TASKS_BY_NAME[task_name]
-    cp = build_or_load_dataset_cache(spec, cache_dir=cache_dir, core_id=core_id)
-    scp = _ensure_split_cache(cp, split)
+    _, count, _ = _split_specs(spec, repeats)[split]
+    cp = build_or_load_dataset_cache(spec, cache_dir=cache_dir, core_id=core_id, ref_repeats=repeats)
+    scp = _split_path(cp, split)
     so = precompiled_so
     if so is None and cython_code.strip():
         ok, so, cerr = precompile_cython(cython_code)
@@ -317,23 +360,20 @@ def evaluate_solver(
     try:
         wd = td / "work"; wd.mkdir()
         if so is not None and so.exists():
-            try:
-                os.link(so, wd / "_fast_ext.so")
-            except OSError:
-                shutil.copy2(so, wd / "_fast_ext.so")
+            shutil.copy2(so, wd / "_fast_ext.so")
         wp, pp, rp = td / "w.py", td / "p.json", td / "r.json"
         wp.write_text(_WORKER, encoding="utf-8")
         pp.write_text(json.dumps({
             "src_dir": str(Path(__file__).resolve().parents[2]), "task_name": task_name, "workdir": str(wd),
-            "cache_path": str(cp), "split_cache_path": str(scp), "split": split, "repeats": repeats, "core_id": core_id, "solver_code": solver_code,
+            "split_cache_path": str(scp), "split": split, "count": count, "core_id": core_id, "solver_code": solver_code,
         }), encoding="utf-8")
         t0 = time.perf_counter()
-        to, rc, out, err = run_subprocess_pgrp([sys.executable, str(wp), str(pp), str(rp)], timeout=timeout_s, env={**os.environ, **SINGLE_THREAD_BLAS_ENV})
+        to, rc, out, err = run_subprocess_pgrp([sys.executable, str(wp), str(pp), str(rp)], timeout=timeout_s, env=candidate_env())
         if to:
-            return EvalResult(False, 0.0, 1.0, 0, spec.n_dev if split == "dev" else spec.n_test, 0.0, 0.0, True, "timeout", f"Timeout >{timeout_s:.0f}s", eval_wall_s=time.perf_counter() - t0)
-        if rp.exists():
+            return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, True, "timeout", f"Timeout >{timeout_s:.0f}s", eval_wall_s=time.perf_counter() - t0)
+        if not rc and rp.exists():
             return EvalResult(**json.loads(rp.read_text(encoding="utf-8")))
-        return EvalResult(False, 0.0, 1.0, 0, spec.n_dev if split == "dev" else spec.n_test, 0.0, 0.0, False, "subprocess_crash", (err or out or f"rc={rc}")[-1200:], eval_wall_s=time.perf_counter() - t0)
+        return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, False, "subprocess_crash", (err or out or f"rc={rc}")[-1200:], eval_wall_s=time.perf_counter() - t0)
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -356,7 +396,7 @@ class AlgoTuneAdapter:
     code_feat_fn = staticmethod(extract_ast_features)
 
     def __init__(self, task_name: str, eval_lock: asyncio.Lock, dev_cache: OrderedDict[tuple[str, str], EvalResult],
-                 cpu_core: int = 0, dev_repeats: int = 2, test_repeats: int = 3, ood_repeats: int = 2, cache_dir: Path | None = None) -> None:
+                 cpu_core: int = 0, dev_repeats: int = 1, test_repeats: int = 1, ood_repeats: int = 1, cache_dir: Path | None = None) -> None:
         self.task_name = task_name
         self.spec = TASKS_BY_NAME[task_name]
         self.eval_lock = eval_lock
@@ -387,7 +427,7 @@ class AlgoTuneAdapter:
             elif not cy_ok:
                 valid, sp, err, sline = False, 1.0, cy_err, ""
             else:
-                ck = (self.task_name, hashlib.sha256((py + "\0" + cy).encode("utf-8")).hexdigest()[:24])
+                ck = (self.task_name, hashlib.sha256(f"{self.dev_repeats}:{self.cpu_core}:{py}\0{cy}".encode()).hexdigest()[:24])
                 ev = self.dev_cache.get(ck)
                 if ev is not None:
                     self.dev_cache.move_to_end(ck)
@@ -423,6 +463,8 @@ class AlgoTuneAdapter:
             ov, os_ = bool(eo.valid), float(eo.speedup) if eo.valid else 1.0
         return {
             "benchmark": "algotune", "task_name": self.task_name, "category": self.spec.category,
+            "timing_protocol": _TIMING_PROTOCOL,
+            "timing_repeats": {"dev": self.dev_repeats, "test": self.test_repeats, "ood": self.ood_repeats},
             "condition_id": cond.condition_id, "k_families": cond.k_families, "swarm_size": cond.swarm_size,
             "mode": cond.mode, "roster": list(cond.round_roster or cond.roster), "rounds": cond.rounds,
             "total_calls": len(steps), "total_usd": sum(s["estimated_usd"] for s in steps), "wall_time_s": wall_s,

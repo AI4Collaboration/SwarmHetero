@@ -26,6 +26,7 @@ import numpy as np
 
 from swarm_diversity.client import LLMResponse, OpenRouterClient
 from swarm_diversity.config import ConditionSpec, PROMPT_POSTURES
+from swarm_diversity.progress import RunJournal
 
 SINGLE_THREAD_BLAS_ENV: dict[str, str] = {
     "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
@@ -314,6 +315,7 @@ def render_blackboard(
     max_top_solutions: int = 6, max_full_code_blocks: int = 3, max_recent_notes: int = 16,
     max_code_chars: int = 24000, max_note_chars: int = 1200, higher_is_better: bool = True,
     rank_key_fn: Callable[[dict[str, Any]], Any] | None = None,
+    code_budget: int | None = None,
 ) -> str:
     if not entries:
         return "=== SHARED ROOM (Round 1 — Empty) ===\nNo messages or verified submissions yet."
@@ -323,7 +325,18 @@ def render_blackboard(
     vis = [e for e in entries if e.get("board_note") or (e.get("code") and not e.get(valid_key))]
     if vis:
         parts.append("\n--- Recent Room Activity ---")
-        for e in vis[-max_recent_notes:]:
+        recent = vis[-max_recent_notes:]
+        if code_budget is not None:
+            # Keep the newest occurrence of identical updates by the same author.
+            seen = set()
+            unique = []
+            for e in reversed(recent):
+                key = (e["agent_idx"], e.get("board_note"), e.get("error"), e.get(score_key), e.get(valid_key))
+                if key not in seen:
+                    unique.append(e)
+                    seen.add(key)
+            recent = reversed(unique)
+        for e in recent:
             who = f"Agent {e['agent_idx']}" + (" (you)" if e["agent_idx"] == agent_idx else "")
             if not e.get("code"):
                 vtag = "message-only"
@@ -364,13 +377,22 @@ def render_blackboard(
             if full_n >= max_full_code_blocks:
                 parts.append(f"{hdr} — [leaderboard summary; top {max_full_code_blocks} distinct full solutions shown above]")
                 continue
-            shown_sets.append((ri, ls)); full_n += 1
             blocks = [hdr]
             if cy := (e.get("cython_code") or "").strip():
                 blocks.append(f"```cython\n{cy[:max_code_chars]}" + ("\n# ... [truncated]" if len(cy) > max_code_chars else "") + "\n```")
             ct = e["code"]
             blocks.append(f"```{code_lang}\n{ct[:max_code_chars]}" + ("\n# ... [truncated]" if len(ct) > max_code_chars else "") + "\n```")
-            parts.append("\n".join(blocks))
+            block = "\n".join(blocks)
+            # Keep the best code at the original per-block limit. Only include
+            # secondary solutions if they fit whole, otherwise retain the score.
+            if code_budget is not None:
+                if full_n and len(block) > code_budget:
+                    parts.append(hdr)
+                    continue
+                code_budget -= len(block)
+            shown_sets.append((ri, ls))
+            full_n += 1
+            parts.append(block)
 
     own = [e for e in entries if e["agent_idx"] == agent_idx]
     if own and own[-1].get("code") and not own[-1].get(valid_key):
@@ -541,22 +563,70 @@ class OpenEndedAdapter:
         }
 
 
-async def run_swarm(client: OpenRouterClient, cond: ConditionSpec, adapter: BenchmarkAdapter) -> dict[str, Any]:
+def compact_board(entries: Sequence[dict], adapter: BenchmarkAdapter, n: int) -> str:
+    """Identical prefix for all peers, with up to two recent notes per agent."""
+    return render_blackboard(
+        entries, -1, adapter.score_key, adapter.valid_key, adapter.code_lang,
+        max_top_solutions=max(2, min(n, 6)), max_recent_notes=2 * n,
+        max_note_chars=320, code_budget=18000, rank_key_fn=adapter.rank_key,
+    )
+
+
+async def run_swarm(
+    client: OpenRouterClient, cond: ConditionSpec, adapter: BenchmarkAdapter, *,
+    journal: RunJournal | None = None, compact: bool = False, transport_retries: int = 0,
+) -> dict[str, Any]:
     """Unified multi-round self-organizing blackboard swarm engine for ADRS, AlphaEvolve, AlgoTune, and ALE-Bench."""
     t0 = time.perf_counter()
     header = adapter.task_header()
     n_agents, temps, postures = len(cond.roster), cond.get_temperatures(), cond.get_prompt_postures()
-    board: list[dict[str, Any]] = []
+    board, replies = journal.restore() if journal else ([], {})
     own: list[list[dict[str, Any]]] = [[] for _ in range(n_agents)]
-    best: dict[str, Any] | None = None
+    for step in board:
+        own[step["agent_idx"]].append(step)
+    shared = cond.mode == "blackboard"
+    systems = []
+    for a, posture in enumerate(postures):
+        if compact:
+            instructions = (
+                f"Collaborate freely with {n_agents} peers (including you) via the anonymous board. "
+                "No assigned roles. Text outside code is shared next round; keep notes short."
+                if shared else "Work independently. Only your own previous results are visible."
+            )
+            instructions = (
+                f"\n{cond.rounds} rounds. {instructions} Submit complete fenced code first for dev evaluation. "
+                "No tool calls. Keep reasoning concise."
+            )
+        elif shared:
+            instructions = SWARM_PROTOCOL_ADDON.format(
+                agent_idx=a, n_agents=n_agents, max_idx=n_agents - 1, total_rounds=cond.rounds
+            )
+        else:
+            instructions = INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
+        systems.append(adapter.system_prompt + (PROMPT_POSTURES[posture] if posture else "") + instructions)
 
-    for r_idx in range(1, cond.rounds + 1):
+    async def request(r: int, a: int, prompt: str) -> LLMResponse:
+        if a in replies:
+            return replies[a]
+        for attempt in range(transport_retries + 1):
+            response = await client.complete(cond.model_for(r, a), systems[a], prompt, temperature=temps[a])
+            if response.finish_reason not in ("error", "http_error"):
+                if journal:
+                    journal.reply(r, a, response)
+                return response
+            if response.finish_reason == "http_error" or attempt == transport_retries:
+                raise RuntimeError(f"Transport failure in round {r}, agent {a}; saved successful replies")
+
+    for r_idx in range(len(board) // n_agents + 1, cond.rounds + 1):
         r_models = [cond.model_for(r_idx, a) for a in range(n_agents)]
         jobs = []
+        common = compact_board(board, adapter, n_agents) if compact and shared else None
         for a in range(n_agents):
-            posture_txt = PROMPT_POSTURES.get(postures[a], "")
-            if cond.mode == "blackboard":
-                sys_p = adapter.system_prompt + posture_txt + SWARM_PROTOCOL_ADDON.format(agent_idx=a, n_agents=n_agents, max_idx=n_agents - 1, total_rounds=cond.rounds)
+            if compact:
+                view = common if common is not None else compact_board(own[a], adapter, 1)
+                if own[a] and own[a][-1].get("code") and not own[a][-1].get(adapter.valid_key):
+                    view += f"\nYour last submission failed: {own[a][-1].get('error', '')[:320]}"
+            elif shared:
                 view = render_blackboard(
                     board, a, adapter.score_key, adapter.valid_key, adapter.code_lang,
                     max_top_solutions=2 if n_agents == 1 else min(n_agents, 6),
@@ -564,7 +634,6 @@ async def run_swarm(client: OpenRouterClient, cond: ConditionSpec, adapter: Benc
                     rank_key_fn=adapter.rank_key,
                 )
             else:
-                sys_p = adapter.system_prompt + posture_txt + INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
                 view = render_blackboard(
                     own[a], a, adapter.score_key, adapter.valid_key, adapter.code_lang,
                     max_top_solutions=2, max_recent_notes=12, higher_is_better=adapter.higher_is_better,
@@ -580,23 +649,39 @@ async def run_swarm(client: OpenRouterClient, cond: ConditionSpec, adapter: Benc
                     + (f" | error={le.get('error', '')[:200]}" if le.get("error") else "")
                 )
             usr_p = f"{header}\n\n{view}\n\nRound {r_idx}/{cond.rounds} — Agent {a}: Make your contribution now{adapter.turn_suffix()}."
-            jobs.append(client.complete(r_models[a], sys_p, usr_p, temperature=temps[a]))
+            jobs.append(asyncio.create_task(request(r_idx, a, usr_p)))
 
-        resps = await asyncio.gather(*jobs)
+        try:
+            resps = await asyncio.gather(*jobs)
+        except BaseException:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            raise
+        replies.clear()
         round_steps = await adapter.eval_round(r_idx, r_models, resps)
+        if [st["agent_idx"] for st in round_steps] != list(range(n_agents)):
+            raise ValueError("Evaluator returned missing or out-of-order agents")
         for st in round_steps:
             a = int(st["agent_idx"])
-            if cond.temperatures:
-                st["temperature"] = temps[a]
+            st["temperature"] = temps[a]
+            st["model_id"] = resps[a].openrouter_id
+            st["reasoning_effort"] = resps[a].reasoning_effort
+            st["usage_estimated"] = resps[a].usage_estimated
             if cond.prompt_postures:
                 st["prompt_posture"] = postures[a]
             board.append(st)
             own[a].append(st)
-            if st.get(adapter.valid_key) and (best is None or adapter.rank_key(st) > adapter.rank_key(best)):
-                best = st
+        if journal:
+            journal.commit_round(r_idx, round_steps)
 
-    emergent = compute_emergent_swarm_metrics(cond.roster, board, adapter.code_feat_fn, adapter.valid_key, best)
+    best = max((s for s in board if s.get(adapter.valid_key)), key=adapter.rank_key, default=None)
+    emergent = await asyncio.to_thread(
+        compute_emergent_swarm_metrics, cond.roster, board, adapter.code_feat_fn, adapter.valid_key, best
+    )
     rec = await adapter.finalize(cond, board, best, emergent, time.perf_counter() - t0)
+    rec["wall_time_s"] = time.perf_counter() - t0
+    rec["context"] = "compact" if compact else "full"
     if cond.temperatures:
         rec["temperatures"] = list(temps)
     if cond.prompt_postures:

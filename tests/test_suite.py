@@ -56,7 +56,7 @@ def test_config_and_marginal_balance() -> None:
     assert len(dec_cs) == 9 and all(c.swarm_size == 3 and c.rounds == 16 for c in dec_cs)
     assert CONDITIONS_BY_ID["V3_N3R16_K1_D3_TDIV"].get_temperatures() == (0.1, 0.4, 0.9)
     p1_cs = [CONDITIONS_BY_ID[cid] for cid in SUITE_ID_MAP["v3_n3r16_prompt_p1"]]
-    assert len(p1_cs) == 10
+    assert len(p1_cs) == 18
     for tag in ("v3_n3r16_kw1_kp1", "v3_n3r16_kw1_kp3", "v3_n3r16_kw3_kp1", "v3_n3r16_kw3_kp3"):
         sub = [c for c in p1_cs if c.group_tag == tag]
         assert len(set(Counter(m for c in sub for m in c.roster).values())) == 1

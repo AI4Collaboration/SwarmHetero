@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import csv
-import gzip
 import json
 import math
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from pathlib import Path
+from statistics import fmean
 from typing import Any
 
 import matplotlib
@@ -17,7 +18,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.stats import wilcoxon
 
-from swarm_diversity.config import REPO_ROOT, SUITE_ID_MAP
+from swarm_diversity.config import ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP
+from swarm_diversity.plan import AXES, run_status
+from swarm_diversity.swarm import iter_jsonl_records
 
 _OOD_FN = {
     "ADRS": ("task_name", lambda r: float(r.get("sealed_score", 0.0))),
@@ -27,12 +30,16 @@ _OOD_FN = {
 }
 
 
+def _iter_runs(path: Path) -> Iterator[dict[str, Any]]:
+    """Discard code and turn traces before retaining run summaries."""
+    for record in iter_jsonl_records(path):
+        record.pop("steps", None)
+        record.pop("best_code", None)
+        yield record
+
+
 def load_gz(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8") as f:
-        return [json.loads(ln) for ln in f if ln.strip()]
+    return list(iter_jsonl_records(path))
 
 
 def paired_stats(a: list[float], b: list[float], n_boot: int = 5000, seed: int = 202603) -> dict[str, Any]:
@@ -53,7 +60,7 @@ def paired_stats(a: list[float], b: list[float], n_boot: int = 5000, seed: int =
 def _extract(name: str, files: list[Path], tkey: str, ood_fn: Any, cids: list[str]) -> dict[str, Any]:
     by_c: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     for p in files:
-        for r in load_gz(p):
+        for r in _iter_runs(p):
             if r.get("condition_id") in cids:
                 by_c[r["condition_id"]][r[tkey]] = r
     tasks = sorted(set.intersection(*(set(by_c[c]) for c in cids))) if all(by_c[c] for c in cids) else []
@@ -168,7 +175,7 @@ def run_iso(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]
         p = REPO_ROOT / ("results/" + (bm_prefix[bm][1] if tk == "N12_R4" else f"v3_iso_{bm_prefix[bm][0]}_{tag_map[tk]}") + "/runs.jsonl.gz")
         cids = topos[tk][3]
         by_c: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-        for r in load_gz(p):
+        for r in _iter_runs(p):
             if r.get("condition_id") in cids:
                 by_c[r["condition_id"]][r[tkey]] = r
         if not all(by_c[c] for c in cids):
@@ -263,7 +270,7 @@ def run_iso(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]
 
 def run_forensics() -> None:
     """Print OOD/Dev retention, emergent role specialization, and round-by-round K* dynamics."""
-    at_sc = load_gz(REPO_ROOT / "results/v3_algotune_scale/runs.jsonl.gz")
+    at_sc = list(_iter_runs(REPO_ROOT / "results/v3_algotune_scale/runs.jsonl.gz"))
     print("=== AlgoTune-12 OOD/Dev Retention (N=6 vs N=12) ===")
     for cid in SUITE_ID_MAP["v3_scale"]:
         sub = [r for r in at_sc if r["condition_id"] == cid]
@@ -272,50 +279,144 @@ def run_forensics() -> None:
             d, t, o = gm("best_dev_speedup"), gm("test_speedup"), gm("ood_speedup")
             print(f"  {cid:15s}: Dev={d:6.1f}x Test={t:6.1f}x OOD={o:6.1f}x (OOD/Dev={o/d:.2f}) valid_ood={sum(bool(r['best_valid_ood']) for r in sub)}/12")
     print("\n=== Emergent Role Specialization in K=3 Swarms (AlgoTune) ===")
-    at_k3 = [r for fn in ("results/v3_algotune_n3/runs.jsonl.gz", "results/v3_algotune_scale/runs.jsonl.gz") for r in load_gz(REPO_ROOT / fn) if r["condition_id"] in {"V3_N3_K3_DKG", "V3_N6_K3_DKG2", "V3_N12_K3_DKG4"}]
+    at_k3 = (r for fn in ("results/v3_algotune_n3/runs.jsonl.gz", "results/v3_algotune_scale/runs.jsonl.gz")
+             for r in iter_jsonl_records(REPO_ROOT / fn) if r["condition_id"] in {"V3_N3_K3_DKG", "V3_N6_K3_DKG2", "V3_N12_K3_DKG4"})
     r1, win = Counter(), Counter()
     for r in at_k3:
         win[r.get("best_model", "?")] += 1
         r1s = [s for s in r["steps"] if s["round_idx"] == 1 and s.get("dev_valid")]
         if r1s:
             r1[max(r1s, key=lambda x: x["dev_speedup"])["model_short_id"]] += 1
+    n = max(sum(win.values()), 1)
     for m in ("deepseek", "kimi", "glm"):
-        print(f"  {m:9s}: R1_leader={100*r1[m]/max(len(at_k3),1):5.1f}% | Final_Winner={100*win[m]/max(len(at_k3),1):5.1f}%")
+        print(f"  {m:9s}: R1_leader={100*r1[m]/n:5.1f}% | Final_Winner={100*win[m]/n:5.1f}%")
 
 
-def run_three_axis() -> dict[str, Any]:
-    """Analyze completed N=3xR=16 three-axis controls (decoding + marginally balanced 2x2 weight x P1 prompt)."""
-    out: dict[str, Any] = {}
-    for label, files, groups in [
-        ("decoding_at", ["results/v3_iso_at_n3r16/runs.jsonl.gz", "results/v3_three_axis_at_decode/runs.jsonl.gz"], {
-            "T_0.1": ["V3_N3R16_K1_D3_T01", "V3_N3R16_K1_K3_T01", "V3_N3R16_K1_G3_T01"],
-            "T_0.4": ["V3_N3R16_K1_D3", "V3_N3R16_K1_K3", "V3_N3R16_K1_G3"],
-            "T_0.9": ["V3_N3R16_K1_D3_T09", "V3_N3R16_K1_K3_T09", "V3_N3R16_K1_G3_T09"],
-            "T_DIV": ["V3_N3R16_K1_D3_TDIV", "V3_N3R16_K1_K3_TDIV", "V3_N3R16_K1_G3_TDIV"],
-            "W_K3": ["V3_N3R16_K3_DKG"],
-        }),
-        ("prompt_p1_at", ["results/v3_three_axis_at_prompt_p1/runs.jsonl.gz"], {
-            "Kw1_Kp1": ["V3_N3R16_K1_D3_P1_EXP", "V3_N3R16_K1_K3_P1_OPT", "V3_N3R16_K1_G3_P1_AUD"],
-            "Kw1_Kp3": ["V3_N3R16_K1_D3_P1_HET", "V3_N3R16_K1_K3_P1_HET", "V3_N3R16_K1_G3_P1_HET"],
-            "Kw3_Kp1": ["V3_N3R16_K3_DKG_P1_EXP", "V3_N3R16_K3_DKG_P1_OPT", "V3_N3R16_K3_DKG_P1_AUD"],
-            "Kw3_Kp3": ["V3_N3R16_K3_DKG_P1_HET"],
-        }),
-    ]:
-        recs = [r for rel in files for r in load_gz(REPO_ROOT / rel)]
-        by_c = defaultdict(list)
-        for r in recs:
-            by_c[r.get("condition_id")].append(r)
-        summary = {}
-        for g, cids in groups.items():
-            sub = [r for c in cids for r in by_c[c]]
-            if not sub:
+_TaskValues = dict[str, float]
+
+
+def _axis_score(tag: str, row: dict[str, Any]) -> float | None:
+    if tag == "ale":
+        elo = row.get("priv_performance")
+        return float(elo) if elo is not None and math.isfinite(elo) else None
+    # Invalid programs earn only the reference implementation (1x). Do not clip valid slowdowns.
+    if row.get("best_valid_ood") is False:
+        return 0.0
+    speed = row.get("ood_speedup")
+    if row.get("best_valid_ood") is True and speed is not None and math.isfinite(speed) and speed > 0:
+        return math.log(speed)
+    return None
+
+
+def _persistence(em: dict[str, Any]) -> float | None:
+    rho = em.get("rho_persist")
+    if rho is None:
+        first, last = em.get("k_valid_r1"), em.get("k_valid_r16")
+        if first is None or not math.isfinite(first) or first <= 0 or last is None:
+            return None
+        rho = last / first
+    return float(rho) if math.isfinite(rho) else None
+
+
+def _difference(a: _TaskValues, b: _TaskValues) -> _TaskValues:
+    return {t: a[t] - b[t] for t in a.keys() & b.keys()}
+
+
+def _contrast(a: _TaskValues, b: _TaskValues) -> dict[str, Any]:
+    tasks = sorted(a.keys() & b.keys())
+    if not tasks:
+        return {"status": "TBD", "n": 0, "tasks": [], "delta": None}
+    x, y = [a[t] for t in tasks], [b[t] for t in tasks]
+    stats = paired_stats(x, y)
+    if len(tasks) < 2:
+        stats["ci95"] = None
+    if sum(abs(u - v) > 1e-9 for u, v in zip(x, y)) < 5:
+        stats["p"] = None  # paired_stats skips Wilcoxon for fewer than five nonzero pairs.
+    return {"tasks": tasks, "left_mean": fmean(x), "right_mean": fmean(y), **stats}
+
+
+def _axis_benchmark(root: Path, tag: str, task_key: str, tasks: list[str]) -> dict[str, Any]:
+    scores: dict[str, _TaskValues] = defaultdict(dict)
+    persistence: dict[str, _TaskValues] = defaultdict(dict)
+    groups: dict[str, set[str]] = {}
+    protocols = set()
+    coverage = {}
+    for source, suite in AXES.items():
+        ids = set(SUITE_ID_MAP[suite])
+        for cid in ids:
+            groups.setdefault(CONDITIONS_BY_ID[cid].group_tag, set()).add(cid)
+        path = root / f"v3_three_axis_{tag}_{source}" / "runs.jsonl.gz"
+        used = excluded = invalid = 0
+        for row in iter_jsonl_records(path):
+            cid, task = row.get("condition_id"), row.get(task_key)
+            if (cid not in ids or task not in tasks or row.get("total_calls") != 48
+                    or row.get("rounds") != 16 or row.get("swarm_size") != 3
+                    or row.get("mode") != CONDITIONS_BY_ID[cid].mode
+                    or ("steps" in row and run_status(row, CONDITIONS_BY_ID[cid]) != "complete")):
+                excluded += 1
                 continue
-            d_gm = math.exp(np.mean([math.log(max(float(r.get("best_dev_speedup", 1.0)), 1.0)) for r in sub]))
-            o_gm = math.exp(np.mean([math.log(max(float(r.get("ood_speedup", 1.0)), 1.0)) for r in sub]))
-            rhos = [float(r["emergent"].get("rho_persist", 0.0)) for r in sub if "emergent" in r]
-            summary[g] = {"n": len(sub), "ood_gm": round(o_gm, 2), "ood_dev_ret": round(o_gm / max(d_gm, 1e-6), 2), "rho_persist": round(float(np.mean(rhos)) if rhos else 0.0, 3)}
-        out[label] = summary
-    return out
+            score = _axis_score(tag, row)
+            if score is None:
+                excluded += 1
+                continue
+            if cid in scores[task]:
+                raise ValueError(f"Duplicate task/condition in {path}: {task}/{cid}")
+            protocols.add(row.get("protocol"))
+            if len(protocols) > 1:
+                raise ValueError(f"Cannot compare mixed protocols in {root} for {tag}")
+            scores[task][cid] = score
+            used += 1
+            invalid += row.get("best_valid_ood") is False
+            if (rho := _persistence(row.get("emergent") or {})) is not None:
+                persistence[task][cid] = rho
+        coverage[source] = {
+            "runs": used, "expected_runs": len(ids) * len(tasks), "excluded": excluded,
+            "complete_tasks": sorted(t for t, cells in scores.items() if ids <= cells.keys()),
+            **({"invalid_ood": invalid} if tag == "at" else {}),
+        }
+
+    def means(ids: set[str], data: dict[str, _TaskValues] = scores) -> _TaskValues:
+        return {t: fmean(cells[c] for c in ids) for t, cells in data.items() if ids <= cells.keys()}
+
+    # All model/posture and model/temperature combinations receive equal weight within a task.
+    neutral = groups["v3_n3r16_k1"]
+    arms = {
+        "weight": (groups["v3_n3r16_k3"], neutral),
+        "prompt": (groups["v3_n3r16_kw1_kp3"], groups["v3_n3r16_kw1_kp1"]),
+        "decoding": (groups["v3_n3r16_tdiv"], groups["v3_n3r16_t01"] | neutral | groups["v3_n3r16_t09"]),
+    }
+    gains, deltas = {}, {}
+    for axis, (varied, fixed) in arms.items():
+        a, b = means(varied), means(fixed)
+        deltas[axis] = _difference(a, b)
+        gains[axis] = _contrast(a, b)
+        gains[axis]["rho_persist"] = _contrast(means(varied, persistence), means(fixed, persistence))
+
+    # Intersect *task-level* gains, never subtract two estimates from different task populations.
+    dkg_prompt = _difference(means(groups["v3_n3r16_kw3_kp3"]), means(groups["v3_n3r16_kw3_kp1"]))
+    independent = means(groups["v3_i3r16_k3"]), means(groups["v3_i3r16_k1"])
+    return {
+        "metric": "ln(ood_speedup), invalid=1x" if tag == "at" else "private Elo",
+        "complete_focus_tasks": sorted(set.intersection(*(set(d) for d in deltas.values()))),
+        "coverage": coverage, "gains": gains,
+        "weight_minus_prompt": _contrast(deltas["weight"], deltas["prompt"]),
+        "weight_minus_decoding": _contrast(deltas["weight"], deltas["decoding"]),
+        "weight_x_prompt_did": _contrast(dkg_prompt, deltas["prompt"]),
+        "independent_weight": _contrast(*independent),
+        "weight_x_board_did": _contrast(deltas["weight"], _difference(*independent)),
+    }
+
+
+def run_three_axis(results_dir: Path = REPO_ROOT / "results") -> dict[str, Any]:
+    """Paired N=3 × R=16 contrasts using only the fresh harness (never historical iso runs).
+
+    Each gain is varied (left) minus balanced fixed (right), averaged over complete tasks.
+    Positive weight-minus-alternative gaps favor cross-family diversity.
+    """
+    return {
+        "AlgoTune": _axis_benchmark(results_dir, "at", "task_name", ALGOTUNE_SCALE12_NAMES),
+        "ALE-Bench": _axis_benchmark(results_dir, "ale", "problem_id", ALE_SCALE8_TASKS),
+    }
 
 
 if __name__ == "__main__":

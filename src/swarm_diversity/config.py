@@ -154,6 +154,7 @@ V3_SCALE_CONDITIONS = V3_N6_CONDITIONS + V3_N12_CONDITIONS
 V3_I12_R4_CONDITIONS = _dkg_quad("V3_I12", 12, 4, "independent", "v3_i12")
 V3_N6_R8_CONDITIONS = _dkg_quad("V3_N6R8", 6, 8, "blackboard", "v3_n6r8")
 V3_N3_R16_CONDITIONS = _dkg_quad("V3_N3R16", 3, 16, "blackboard", "v3_n3r16")
+V3_I3_R16_CONDITIONS = _dkg_quad("V3_I3R16", 3, 16, "independent", "v3_i3r16")
 V3_N24_R2_CONDITIONS = _dkg_quad("V3_N24R2", 24, 2, "blackboard", "v3_n24r2")
 V3_N48_R1_CONDITIONS = _dkg_quad("V3_N48R1", 48, 1, "independent", "v3_n48r1")
 V3_S1_R48_CONDITIONS: list[ConditionSpec] = [
@@ -163,8 +164,7 @@ V3_S1_R48_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec("V3_S1R48_K3_ROT", 3, 1, ("deepseek",), "blackboard", 48, "v3_s1r48_k3", round_roster=("deepseek", "kimi", "glm")),
 ]
 
-# Targeted Three-Axis Controls at Peak Divergence Slice N=3 x R=16 (OSS ceteris paribus advantage):
-#   1. Decoding heterogeneity (phi_i): T=(0.1, 0.4, 0.9) vs marginally balanced fixed-T controls (0.1 & 0.9; 0.4 already in v3_n3_r16)
+# N=3 x R=16: use a fresh neutral v3_n3_r16 block for both the weight contrast and fixed T=0.4.
 V3_N3R16_DECODE_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec(f"V3_N3R16_K1_{k}3_TDIV", 1, 3, (_F[k],) * 3, "blackboard", 16, "v3_n3r16_tdiv", temperatures=(0.1, 0.4, 0.9))
     for k in ("D", "K", "G")
@@ -172,10 +172,10 @@ V3_N3R16_DECODE_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec(f"V3_N3R16_K1_{k}3_T{tag}", 1, 3, (_F[k],) * 3, "blackboard", 16, f"v3_n3r16_t{tag}", temperatures=(t,) * 3)
     for k in ("D", "K", "G") for tag, t in (("01", 0.1), ("09", 0.9))
 ]
-#   2. Marginally balanced 2x2 Weight x Epistemic-Prompt P1 slice (K_w in {1,3} x K_p in {1,3})
+# Cross family and posture in every cell, cycling varied DKG assignments to balance each model's exposure.
 V3_N3R16_PROMPT_P1_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec(f"V3_N3R16_K1_{k}3_P1_{p[:3].upper()}", 1, 3, (_F[k],) * 3, "blackboard", 16, "v3_n3r16_kw1_kp1", prompt_postures=(p,) * 3)
-    for k, p in (("D", "explore"), ("K", "optimize"), ("G", "audit"))
+    for k in ("D", "K", "G") for p in _P1_TRIO
 ] + [
     ConditionSpec(f"V3_N3R16_K1_{k}3_P1_HET", 1, 3, (_F[k],) * 3, "blackboard", 16, "v3_n3r16_kw1_kp3", prompt_postures=_P1_TRIO)
     for k in ("D", "K", "G")
@@ -183,7 +183,9 @@ V3_N3R16_PROMPT_P1_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec(f"V3_N3R16_K3_DKG_P1_{p[:3].upper()}", 3, 3, ("deepseek", "kimi", "glm"), "blackboard", 16, "v3_n3r16_kw3_kp1", prompt_postures=(p,) * 3)
     for p in _P1_TRIO
 ] + [
-    ConditionSpec("V3_N3R16_K3_DKG_P1_HET", 3, 3, ("deepseek", "kimi", "glm"), "blackboard", 16, "v3_n3r16_kw3_kp3", prompt_postures=_P1_TRIO),
+    ConditionSpec(f"V3_N3R16_K3_DKG_P1_HET{suffix}", 3, 3, ("deepseek", "kimi", "glm"), "blackboard", 16,
+                  "v3_n3r16_kw3_kp3", prompt_postures=_P1_TRIO[i:] + _P1_TRIO[:i])
+    for i, suffix in enumerate(("", "_ROT1", "_ROT2"))
 ]
 
 # Legacy V2 4-Family Archive Suites (kept for reproducing results/*_swarm & results/*_n16)
@@ -211,6 +213,7 @@ _SUITES: dict[str, list[ConditionSpec]] = {
     "v3_i12_r4": V3_I12_R4_CONDITIONS,
     "v3_n6_r8": V3_N6_R8_CONDITIONS,
     "v3_n3_r16": V3_N3_R16_CONDITIONS,
+    "v3_i3_r16": V3_I3_R16_CONDITIONS,
     "v3_n24_r2": V3_N24_R2_CONDITIONS,
     "v3_n48_r1": V3_N48_R1_CONDITIONS,
     "v3_s1_r48": V3_S1_R48_CONDITIONS,
@@ -221,7 +224,7 @@ SUITE_ID_MAP: dict[str, list[str]] = {k: [c.condition_id for c in v] for k, v in
 ALL_CONDITIONS: list[ConditionSpec] = (
     SWARM_N4_CONDITIONS + SWARM_N16_CONDITIONS + SEQUENTIAL_ABLATION_CONDITIONS
     + V3_N3_CONDITIONS + V3_N6_CONDITIONS + V3_N12_CONDITIONS + V3_N18_CONDITIONS
-    + V3_I12_R4_CONDITIONS + V3_N6_R8_CONDITIONS + V3_N3_R16_CONDITIONS
+    + V3_I12_R4_CONDITIONS + V3_N6_R8_CONDITIONS + V3_N3_R16_CONDITIONS + V3_I3_R16_CONDITIONS
     + V3_N48_R1_CONDITIONS + V3_N24_R2_CONDITIONS + V3_S1_R48_CONDITIONS
     + V3_N3R16_DECODE_CONDITIONS + V3_N3R16_PROMPT_P1_CONDITIONS
 )

@@ -1,11 +1,12 @@
 # SwarmHetero experiment guide
 
-## 1. Two research questions, staged comparisons
+## 1. One question, staged comparisons
 
-1. **RQ1 (How much does heterogeneity matter?):** How does mixing equal-strength open-weight model families ($K_w = 1 \to 2 \to 3$) change performance across swarm size, interaction depth, and matched call budgets?
-2. **RQ2 (To what extent can prompt and decoding heterogeneity substitute for weight heterogeneity?):** At the regime where cross-family diversity shows a clear, verified effect (**3 agents × 16 rounds**, 48 call slots), how much of that gain can a single model family recover by varying prompt preferences or sampling temperatures?
+**How much does heterogeneity matter in self-organizing LLM swarms, and how much of that gain comes from model weights versus prompts or decoding?**
 
-The default RQ2 pool uses **AlphaEvolve-16 + ALE-Bench-8 (24 tasks)** because both show strong, clean cross-family effects at 3 × 16 (`p = 0.0245` and `p = 0.0156`) with fast deterministic evaluators and zero repeated-input caching artifacts. AlgoTune-12 (under the fixed `fresh_v2` timer) can be opted in with `--benchmarks alphaevolve alebench algotune`.
+We first measure the magnitude of weight heterogeneity across progressive family counts ($K_w = 1 \to 2 \to 3$), swarm size, and 48-call depth, then test how much of that gain can be recovered within a single model family by varying prompt preferences or sampling temperatures at **3 agents × 16 rounds** (48 call slots).
+
+The default comparison pool uses **AlphaEvolve-16 + ALE-Bench-8 (24 tasks)** because both show strong, clean cross-family effects at 3 × 16 (`p = 0.0245` and `p = 0.0156`) with fast deterministic evaluators and zero repeated-input caching artifacts. AlgoTune-12 (under the fixed `fresh_v2` timer) can be opted in with `--benchmarks alphaevolve alebench algotune`.
 
 Run in gated stages into the same output root so earlier runs are automatically reused:
 

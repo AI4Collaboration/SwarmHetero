@@ -35,7 +35,7 @@ def _block(source, task, ale=False):
     # Scores in log2 units for AlgoTune and with reversed sign in Elo for ALE.
     # The old confounded prompt diagonal averages 9, but all nine controls average 3.
     values = {
-        "neutral": [-1, 1, 0, 6],
+        "neutral": [0, 0, 0, 6],
         "decode": [5, 5, 5, 0, 3, 1, 4, 2, 5],
         "prompt_p1": [9, 0, 0, 0, 9, 0, 0, 0, 9, 4, 4, 4, 2, 2, 2, 1, 3, 8],
         "independent": [0, 0, 0, 1],
@@ -107,6 +107,23 @@ class ThreeAxisTests(unittest.TestCase):
         self.assertEqual(result["AlgoTune"]["coverage"]["neutral"]["invalid_ood"], 1)
         self.assertEqual(result["AlgoTune"]["gains"]["weight"]["rho_persist"]["delta"], 0.25)
         self.assertEqual(result["ALE-Bench"]["gains"]["weight"]["rho_persist"]["status"], "TBD")
+
+    def test_screen_has_direct_comparisons_but_not_balanced_controls(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = ALGOTUNE_SCALE12_NAMES[0]
+            neutral = _block("neutral", task)
+            neutral[0]["ood_speedup"] = 0.2
+            _write(root, "v3_three_axis_at_neutral", neutral)
+            _write(root, "v3_three_axis_at_decode", _block("decode", task)[:3])
+            _write(root, "v3_three_axis_at_prompt_p1", _block("prompt_p1", task)[9:12])
+            result = run_three_axis(root)["AlgoTune"]
+            self.assertAlmostEqual(result["gains"]["weight"]["delta"], 6 * math.log(2))
+            for axis, gap in (("prompt", 2), ("decoding", 1)):
+                comparison = result["direct_comparisons"][f"family_vs_{axis}"]
+                self.assertAlmostEqual(comparison["delta"], gap * math.log(2))
+                self.assertEqual(result[f"weight_minus_{axis}"]["status"], "TBD")
+            self.assertEqual(result["complete_focus_tasks"], [])
 
     def test_complete_blocks_and_task_paired_gaps(self):
         a, b, c = ALGOTUNE_SCALE12_NAMES[:3]

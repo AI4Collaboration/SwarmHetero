@@ -1,11 +1,12 @@
-"""Unified statistical meta-analysis for SwarmHetero: V3 100T ladder, N=3->18 scaling, Iso-Budget B=48, Causal 2x2, Forensics, & V2 archive."""
+"""Paired analyses for the new study and separate historical V3 summaries."""
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import math
-import sys
+import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from pathlib import Path
@@ -86,7 +87,7 @@ def _extract(name: str, files: list[Path], tkey: str, ood_fn: Any, cids: list[st
             "em": {c: {k: float(np.mean(vs)) for k, vs in d.items()} for c, d in em_agg.items()}, "by_c": by_c}
 
 
-def run_v3(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]:
+def run_v3(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
     """V3 100-task K=1->2->3 progressive heterogeneity + N=3->6->12->18 scaling."""
     out_dir.mkdir(parents=True, exist_ok=True)
     n3_files = {"ADRS": "results/v3_adrs_n3/runs.jsonl.gz", "AlphaEvolve": "results/v3_alphaevolve_n3/runs.jsonl.gz",
@@ -152,12 +153,12 @@ def run_v3(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]:
                 ax[1].plot(ns, [scale_out["means"][f"N{n}_Hetero"]["score_0_100"] for n in ns], "s-", lw=2.5, color="#16a34a", label="Heterogeneous (K=3)")
                 ax[1].set_xticks(ns); ax[1].set_xlabel("Swarm Size N"); ax[1].set_ylabel("Mean 0-100 OOD Score"); ax[1].set_title("Swarm-Size Scaling Law", fontweight="bold"); ax[1].legend(); ax[1].grid(alpha=0.25)
             fig.tight_layout(); fig.savefig(out_dir / "fig_v3_main.png", bbox_inches="tight"); plt.close(fig)
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(f"Could not render the historical V3 figure: {exc}")
     return meta
 
 
-def run_iso(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]:
+def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
     """Iso-Budget B=48 (N x R = 48) optimality curve, Causal 2x2 DiD, and Wave 2 boundary probes."""
     out_dir.mkdir(parents=True, exist_ok=True)
     topos = {
@@ -239,10 +240,15 @@ def run_iso(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]
 
     meta = {"primary_40t": p_rows, "primary_native": p_nat, "causal_2x2": causal, "boundary_probes": probes}
     (out_dir / "v3_iso_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    md = ["# SwarmHetero V3 Iso-Budget B=48 & Causal 2×2 Report", "",
+    md = ["# SwarmHetero V3: 48-call allocation and communication contrasts", "",
           "| Topology | Tasks | Homo (0-100) | **Hetero (0-100)** | Δ [95% CI] | p |", "|---|---:|---:|---:|---:|---:|"]
     md += [f"| `{r['label']}` | {r['n_tasks']} | {r['homo_0_100']:.1f} | **{r['hetero_0_100']:.1f}** | {r['delta']:+.1f} [{r['ci95'][0]:+.1f}, {r['ci95'][1]:+.1f}] | `{r['p']:.3g}` |" for r in p_rows]
-    md += ["", f"- **Causal 2×2 (`n={causal['n_tasks']}`)**: Homo comm `{causal['comm_effect_homo']['delta']:+.1f}` (p=`{causal['comm_effect_homo']['p']:.3g}`) vs Hetero comm **`{causal['comm_effect_hetero']['delta']:+.1f}`** (p=`{causal['comm_effect_hetero']['p']:.3g}`), DiD **`{causal['did_interaction']['delta']:+.1f}`**"]
+    interaction = causal["did_interaction"]
+    md += ["", f"- **Communication comparison (`n={causal['n_tasks']}`)**: "
+           f"one family `{causal['comm_effect_homo']['delta']:+.1f}` vs. "
+           f"three families `{causal['comm_effect_hetero']['delta']:+.1f}`; "
+           f"interaction `{interaction['delta']:+.1f}` "
+           f"(95% CI [{interaction['ci95'][0]:+.1f}, {interaction['ci95'][1]:+.1f}], p={interaction['p']:.3g})."]
     (out_dir / "v3_iso_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     try:
         fig, ax = plt.subplots(1, 3, figsize=(16.5, 4.9), dpi=190)
@@ -261,10 +267,10 @@ def run_iso(out_dir: Path = REPO_ROOT / "results/v3_analysis") -> dict[str, Any]
             a = did_nat["AlgoTune"]; bx = np.array([0, 1])
             ax[2].bar(bx - 0.17, [a["I12_R4"]["homo_ood_gm"], a["I12_R4"]["hetero_ood_gm"]], width=0.34, color="#94a3b8", label="No-Board Indep")
             ax[2].bar(bx + 0.17, [a["N12_R4"]["homo_ood_gm"], a["N12_R4"]["hetero_ood_gm"]], width=0.34, color=["#ef4444", "#16a34a"], label="Free Blackboard")
-            ax[2].set_xticks(bx); ax[2].set_xticklabels(["Homo K=1", "Hetero K=3"]); ax[2].set_title("C. Causal 2×2 (AlgoTune-12)", fontweight="bold"); ax[2].legend(); ax[2].grid(axis="y", alpha=0.25)
+            ax[2].set_xticks(bx); ax[2].set_xticklabels(["Homo K=1", "Hetero K=3"]); ax[2].set_title("C. Communication (AlgoTune-12)", fontweight="bold"); ax[2].legend(); ax[2].grid(axis="y", alpha=0.25)
         fig.tight_layout(); fig.savefig(out_dir / "fig_v3_iso_optimality.png", bbox_inches="tight"); plt.close(fig)
-    except Exception:
-        pass
+    except Exception as exc:
+        warnings.warn(f"Could not render the historical 48-call figure: {exc}")
     return meta
 
 
@@ -299,12 +305,13 @@ def _axis_score(tag: str, row: dict[str, Any]) -> float | None:
     if tag == "ale":
         elo = row.get("priv_performance")
         return float(elo) if elo is not None and math.isfinite(elo) else None
-    # Invalid programs earn only the reference implementation (1x). Do not clip valid slowdowns.
+    # As in the historical ISO comparison, fall back to the 1x reference
+    # for invalid *and* slower programs. An invalid answer cannot beat a valid one.
     if row.get("best_valid_ood") is False:
         return 0.0
     speed = row.get("ood_speedup")
     if row.get("best_valid_ood") is True and speed is not None and math.isfinite(speed) and speed > 0:
-        return math.log(speed)
+        return math.log(max(1.0, speed))
     return None
 
 
@@ -395,8 +402,17 @@ def _axis_benchmark(root: Path, tag: str, task_key: str, tasks: list[str]) -> di
     # Intersect *task-level* gains, never subtract two estimates from different task populations.
     dkg_prompt = _difference(means(groups["v3_n3r16_kw3_kp3"]), means(groups["v3_n3r16_kw3_kp1"]))
     independent = means(groups["v3_i3r16_k3"]), means(groups["v3_i3r16_k1"])
+    # The practical substitution question is a direct score comparison.
+    # Balanced improvements over each intervention's own baseline are distinct.
+    varied = {axis: means(ids) for axis, (ids, _) in arms.items()}
+    common = set.intersection(*(set(v) for v in varied.values()), set(means(neutral)))
+    recipes = {axis: {t: v[t] for t in common} for axis, v in varied.items()}
     return {
-        "metric": "ln(ood_speedup), invalid=1x" if tag == "at" else "private Elo",
+        "metric": "ln(max(1, ood_speedup)), invalid=1x" if tag == "at" else "private Elo",
+        "direct_comparisons": {
+            f"family_vs_{axis}": _contrast(recipes["weight"], recipes[axis])
+            for axis in ("prompt", "decoding")
+        },
         "complete_focus_tasks": sorted(set.intersection(*(set(d) for d in deltas.values()))),
         "coverage": coverage, "gains": gains,
         "weight_minus_prompt": _contrast(deltas["weight"], deltas["prompt"]),
@@ -407,7 +423,7 @@ def _axis_benchmark(root: Path, tag: str, task_key: str, tasks: list[str]) -> di
     }
 
 
-def run_three_axis(results_dir: Path = REPO_ROOT / "results") -> dict[str, Any]:
+def run_three_axis(results_dir: Path = REPO_ROOT / "runs/r0") -> dict[str, Any]:
     """Paired N=3 × R=16 contrasts using only the fresh harness (never historical iso runs).
 
     Each gain is varied (left) minus balanced fixed (right), averaged over complete tasks.
@@ -420,7 +436,13 @@ def run_three_axis(results_dir: Path = REPO_ROOT / "results") -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", default="three_axis",
+                        choices=("three_axis", "v3", "iso", "forensics", "all"))
+    parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "runs/r0",
+                        help="Input root for fresh three-axis comparisons only")
+    args = parser.parse_args()
+    mode = args.mode
     if mode in ("v3", "all"):
         m = run_v3()
         print(f"[v3] N={m['total_tasks']} tasks | " + " | ".join(f"{r['group']}={r['score_0_100']:.1f}" for r in m["groups"]))
@@ -430,5 +452,5 @@ if __name__ == "__main__":
     if mode in ("forensics", "all"):
         run_forensics()
     if mode in ("three_axis", "all"):
-        ta = run_three_axis()
-        print("[three_axis]", json.dumps(ta))
+        ta = run_three_axis(args.results_dir)
+        print(json.dumps(ta, indent=2, allow_nan=False))

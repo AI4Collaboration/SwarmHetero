@@ -26,7 +26,7 @@ ISO = {"i12": "v3_i12_r4", "n6r8": "v3_n6_r8", "n3r16": "v3_n3_r16",
        "n24r2": "v3_n24_r2", "n48r1": "v3_n48_r1", "s1r48": "v3_s1_r48"}
 AXES = {"neutral": "v3_n3_r16", "decode": "v3_n3r16_decode",
         "prompt_p1": "v3_n3r16_prompt_p1", "independent": "v3_i3_r16"}
-FOCUSED = {"focus", "communication", "three_axis"}
+FOCUSED = {"screen", "focus", "communication", "three_axis"}
 
 
 @dataclass(frozen=True)
@@ -72,12 +72,17 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
             add(bm, "v3_n3", f"smoke_{sh}", [task], ["V3_N3_K1_DDD", "V3_N3_K3_DKG"])
         if preset in FOCUSED and bm in ("algotune", "alebench"):
             for tag, suite in AXES.items():
-                if preset == "focus" and tag == "independent":
+                if preset in ("screen", "focus") and tag == "independent":
                     continue
                 if preset == "communication" and tag not in ("neutral", "independent"):
                     continue
                 ids = SUITE_ID_MAP[suite]
-                if preset == "focus" and tag == "prompt_p1":
+                if preset == "screen" and tag in ("prompt_p1", "decode"):
+                    # Compare the deployed recipes first; no causal prompt or
+                    # temperature effect is estimable until the fixed arms exist.
+                    ids = [c for c in ids if CONDITIONS_BY_ID[c].group_tag in
+                           {"v3_n3r16_tdiv", "v3_n3r16_kw1_kp3"}]
+                elif preset == "focus" and tag == "prompt_p1":
                     # Only single-family prompt controls are needed for substitution.
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 1]
                 add(bm, suite, f"v3_three_axis_{sh}_{tag}", SCALE[bm], ids)
@@ -100,8 +105,10 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
 def protocol_id(context: str, output_limit: int | None, repeat_id: int) -> str:
     """Version inputs that affect predictions, not concurrency, costs or task filters."""
     return digest({
-        "harness": "fresh-timing-v1", "context": context, "max_output": output_limit,
+        "harness": "fresh_v2", "context": context, "max_output": output_limit,
         "repeat_id": repeat_id, "endpoint": resolve_chat_completions_url(),
+        "tasks": [asdict(t) for t in TASKS_BY_NAME.values()],
+        "scale": SCALE,
         "reasoning": os.environ.get("SWARM_REASONING_EFFORT", "").strip().lower(),
         "models": {m: (resolve_model_id(m), spec.max_tokens, spec.reasoning) for m, spec in MODELS.items()},
         "postures": PROMPT_POSTURES,
@@ -123,7 +130,11 @@ def sources(directory: Path):
 
 def run_status(record: dict, cond) -> str:
     steps = record.get("steps", [])
-    if len(steps) != cond.swarm_size * cond.rounds or any(
+    if (record.get("total_calls", len(steps)) != len(steps) or
+            record.get("mode", cond.mode) != cond.mode or
+            len(steps) != cond.swarm_size * cond.rounds):
+        return "partial"
+    if any(
         s.get("round_idx") != i // cond.swarm_size + 1 or s.get("agent_idx") != i % cond.swarm_size
         for i, s in enumerate(steps)
     ):
@@ -145,7 +156,8 @@ def consolidate(directory: Path, task_key: str) -> int:
         if key in records and records[key].get("protocol") != r.get("protocol"):
             raise ValueError(f"Cannot merge incompatible protocols for {key}")
         cond = CONDITIONS_BY_ID.get(key[0])
-        rank = (int(cond is not None and run_status(r, cond) == "partial"), count_transport_errors(r))
+        status = run_status(r, cond) if cond else "complete"
+        rank = (("complete", "flagged", "partial").index(status), count_transport_errors(r))
         if key not in records or rank < quality[key]:
             records[key], quality[key] = r, rank
     if records:

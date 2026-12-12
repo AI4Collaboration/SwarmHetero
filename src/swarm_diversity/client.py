@@ -171,7 +171,10 @@ class OpenRouterClient:
         self.keep_reasoning = keep_reasoning
         self._attempts = 0
         self._reserved = 0.0
-        self._abort = None
+        self._in_progress = 0
+        self._tokens = 0
+        self._unknown_usage = 0
+        self._abort: RuntimeError | None = None
         self._api_key = (api_key or load_api_key(self.chat_url)).strip()
         eff = max(1, int(max_concurrency if max_concurrency is not None else os.environ.get("SWARM_MAX_CONCURRENCY", "96")))
         self.max_concurrency = eff
@@ -214,6 +217,7 @@ class OpenRouterClient:
     def stats(self) -> dict[str, Any]:
         return {
             "attempts": self._attempts, "calls": self._total_calls, "usd": round(self._spent_usd, 6),
+            "reported_tokens": self._tokens, "unknown_usage": self._unknown_usage,
             "rl_429": self._rl_waits, "retries": self._err_retries,
             "active_limit": self._global_limiter.current_limit,
         }
@@ -222,11 +226,11 @@ class OpenRouterClient:
         try:
             r = await self._client.get(resolve_models_url(self.chat_url), headers=self._headers(), timeout=15.0)
             if r.status_code in (401, 403):
-                raise FatalAuthError(f"Preflight auth failed (HTTP {r.status_code}): {r.text[:200]}")
+                raise FatalAuthError(f"Preflight auth failed (HTTP {r.status_code})")
         except FatalAuthError:
             raise
-        except Exception:
-            return
+        except httpx.TransportError as exc:
+            raise RuntimeError("Cannot reach API during preflight") from exc
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -325,17 +329,20 @@ class OpenRouterClient:
         reserve = (prompt_bound * spec.input_usd_per_m + payload["max_tokens"] * spec.output_usd_per_m) / 1e6
         async with self._budget:
             while True:
-                if self._abort:
+                if not self._abort:
+                    if self.max_calls is not None and self._attempts >= self.max_calls:
+                        self._abort = BudgetExceededError(f"POST limit reached ({self.max_calls})")
+                    elif self._spent_usd + reserve > self._max_usd:
+                        self._abort = BudgetExceededError(f"Insufficient estimated USD for next request (${reserve:.4f})")
+                if self._abort and not self._in_progress:
                     raise self._abort
-                if self.max_calls is not None and self._attempts >= self.max_calls:
-                    raise BudgetExceededError(f"POST limit reached ({self.max_calls})")
-                if self._spent_usd + reserve > self._max_usd:
-                    raise BudgetExceededError(f"Insufficient estimated USD for next request (${reserve:.4f} reserved per call)")
-                if self._spent_usd + self._reserved + reserve <= self._max_usd:
+                if not self._abort and self._spent_usd + self._reserved + reserve <= self._max_usd:
                     break
+                # Let already-paid requests finish and save their replies before stopping.
                 await self._budget.wait()
             self._reserved += reserve
             self._attempts += 1
+            self._in_progress += 1
 
         charge = reserve  # Timeout, cancellation or missing usage: assume the full reservation.
         try:
@@ -344,12 +351,15 @@ class OpenRouterClient:
                 self._send_once(payload, payload["stream"], started), timeout=self._max_total_s
             )
             status, _, body, _, _, _, usage, _ = result
-            estimated = not (usage.get("prompt_tokens") and usage.get("completion_tokens"))
+            pt, ct = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+            estimated = pt <= 0 or ct <= 0
             if 400 <= status < 500:
                 charge = 0.0
             elif not estimated:
-                charge = (int(usage["prompt_tokens"]) * spec.input_usd_per_m
-                          + int(usage["completion_tokens"]) * spec.output_usd_per_m) / 1e6
+                self._tokens += pt + ct
+                charge = (pt * spec.input_usd_per_m + ct * spec.output_usd_per_m) / 1e6
+            else:
+                self._unknown_usage += 1
             if status in (401, 403):
                 self._abort = FatalAuthError(f"HTTP {status}: authentication or account access denied")
                 raise self._abort
@@ -358,7 +368,8 @@ class OpenRouterClient:
             return result, charge, estimated, time.perf_counter() - started
         finally:
             async with self._budget:
-                self._reserved = max(0.0, self._reserved - reserve)
+                self._in_progress -= 1
+                self._reserved = max(0.0, self._reserved - reserve) if self._in_progress else 0.0
                 self._spent_usd += charge
                 self._budget.notify_all()
 
@@ -368,7 +379,7 @@ class OpenRouterClient:
         system_prompt: str,
         user_prompt: str,
         temperature: float | None = None,
-        max_retries: int = 8,
+        max_retries: int = 3,
         reasoning_override: dict | None = None,
         max_tokens_override: int | None = None,
     ) -> LLMResponse:
@@ -416,6 +427,8 @@ class OpenRouterClient:
                     await mlim.on_rate_limit()
                     w = self._retry_after(resp, body, rl_n) if status == 429 else 3.0
                     self._cooldown(spec.short_id, w + 0.5)
+                    if rl_n == 32 or max_retries <= 0:
+                        break
                     await asyncio.sleep(w + random.uniform(0.4, 2.5))
                     continue
                 if status == 400:
@@ -427,6 +440,8 @@ class OpenRouterClient:
                     raise RequestRejectedError(f"{model_id}: HTTP 400; check model and requested decoding parameters")
                 if status in (408, 409, 500, 502, 503, 504) or (520 <= status <= 529) or (status == 200 and body):
                     last_err, err_n, self._err_retries = f"HTTP {status}: {body[:240]}", err_n + 1, self._err_retries + 1
+                    if err_n == max_err:
+                        break
                     await asyncio.sleep(min(1.5 * (2 ** min(err_n, 5)), 45.0) + random.uniform(0.2, 2.0))
                     continue
                 if status != 200:

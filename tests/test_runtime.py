@@ -1,0 +1,202 @@
+"""Offline launch, token budget and crash recovery regressions."""
+
+import asyncio
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import run
+from swarm_diversity.client import (
+    BudgetExceededError, FatalAuthError, LLMResponse, OpenRouterClient, RequestRejectedError,
+)
+from swarm_diversity.config import CONDITIONS_BY_ID
+from swarm_diversity.plan import Study, consolidate, plan, studies
+from swarm_diversity.progress import RunJournal
+from swarm_diversity.swarm import (
+    OpenEndedAdapter, candidate_env, compact_board, iter_jsonl_records,
+    run_swarm, write_deterministic_gz,
+)
+
+
+def response(model):
+    return LLMResponse(model, model, "```python\nx = 1\n```\nshort note", "not for disk",
+                       "stop", 10, 5, 1, 0.001, 0.1, "mock")
+
+
+def adapter():
+    def evaluate(task, code, sealed):
+        return True, 1.0, float(sealed), 0.0, ""
+    return OpenEndedAdapter("synthetic", "toy", "toy", "task", "system", "x", evaluate)
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_previews_never_construct_clients_or_prepare_data(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "OpenRouterClient") as client, \
+                patch.object(run, "build_or_load_dataset_cache") as build, redirect_stdout(io.StringIO()) as stream:
+            run.dispatch(run.parse_args(["--benchmark", "algotune", "--dry-run", "--tasks", "set_cover",
+                                         "--out-dir", tmp]))
+            for preset in ("focus", "three_axis", "communication"):
+                run.dispatch(run.parse_args(["--preset", preset, "--results-dir", tmp]))
+            self.assertFalse(list(Path(tmp).iterdir()))
+            build.assert_not_called()
+            client.assert_not_called()
+            for count in ("84", "24,000", "33,600", "7,680"):
+                self.assertIn(f"| {count} LLM calls", stream.getvalue())
+
+    def test_execution_needs_explicit_scope_and_budget(self):
+        with patch("sys.stderr", io.StringIO()):
+            for flags in (["--execute"], ["--preset", "focus", "--execute"],
+                          ["--execute", "--max-calls", "2"], ["--merge", "--dry-run"],
+                          ["--dry-run", "--execute"], ["--max-usd", "nan"]):
+                with self.assertRaises(SystemExit):
+                    run.parse_args(flags)
+
+    def test_archive_flags_partial_runs_shards_and_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "out"
+            cid = "V3_N3_K3_DKG"
+            study = Study("adrs", "v3_n3", "out", ["a", "b", "c"], [cid])
+            steps = [dict(agent_idx=i % 3, round_idx=i // 3 + 1, finish_reason="stop") for i in range(12)]
+            a = dict(condition_id=cid, task_name="a", steps=steps)
+            b = dict(a, task_name="b", steps=[dict(steps[0], finish_reason="http_error", error="HTTP 401"), *steps[1:]])
+            c = dict(a, task_name="c", steps=steps[:2])
+            write_deterministic_gz(directory / "runs.jsonl.gz", [b, c])
+            write_deterministic_gz(Path(tmp) / "out_c5" / "runs.jsonl.gz", [a])
+            p = plan(study, directory, "abc")
+            self.assertEqual((p.pending, p.calls, p.flagged), ([("c", cid)], 12, 1))
+            self.assertEqual(plan(study, directory, "abc", repair=True).calls, 24)
+            self.assertEqual(consolidate(directory, study.task_key), 3)
+            (directory / "runs.jsonl").write_text('{"partial":')
+            with self.assertRaisesRegex(ValueError, "Invalid record"):
+                plan(study, directory, "abc")
+
+    def test_partial_round_is_resumed_without_rebuying_replies(self):
+        cid = "V3_N3_K3_DKG"
+        condition = CONDITIONS_BY_ID[cid]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            study = Study("adrs", "v3_n3", "out", ["toy"], [cid])
+            journal = RunJournal(directory, "toy", condition, "abc")
+            client = AsyncMock()
+            client.complete.side_effect = [
+                response("deepseek"), response("kimi"), response("glm"),
+                response("deepseek"), BudgetExceededError(), response("glm"),
+            ]
+            with self.assertRaises(BudgetExceededError):
+                asyncio.run(run_swarm(client, condition, adapter(), journal=journal, compact=True))
+            p = plan(study, directory, "abc")
+            self.assertEqual((p.calls, p.saved), (7, 5))
+            self.assertNotIn("not for disk", "".join(f.read_text() for f in journal.path.glob("*.json")))
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                plan(study, directory, "wrong")
+            client = AsyncMock()
+            client.complete.side_effect = lambda model, *args, **kwargs: response(model)
+            record = asyncio.run(run_swarm(client, condition, adapter(), journal=journal, compact=True))
+            self.assertEqual(client.complete.await_count, 7)
+            self.assertEqual(client.complete.await_args_list[0].args[0], "kimi")
+            self.assertEqual((record["total_calls"], record["sealed_score"]), (12, 1.0))
+            self.assertEqual(plan(study, directory, "abc").calls, 0)
+            journal.finish(record)
+            self.assertFalse(plan(study, directory, "abc").pending)
+            self.assertEqual(consolidate(directory, "task_name"), 1)
+            self.assertFalse(plan(study, directory, "abc").pending)
+            self.assertEqual(len(list(iter_jsonl_records(directory / "runs.jsonl.gz"))), 1)
+
+    def test_repeat_rotations_and_no_board_privacy(self):
+        study = studies("focus", ["algotune"])[0]
+        positions = [study.condition(t, study.conditions[-1]).roster[0] for t in study.tasks[:3]]
+        self.assertEqual(len(set(positions)), 3)
+        cond = replace(CONDITIONS_BY_ID["V3_I3R16_K3_DKG"], rounds=2)
+        client = AsyncMock()
+        client.complete.side_effect = lambda model, *args, **kw: replace(
+            response(model), content=f"```python\nx = '{model}'\n```"
+        )
+        asyncio.run(run_swarm(client, cond, adapter(), compact=True))
+        for call in client.complete.await_args_list[3:]:
+            self.assertIn(call.args[0], call.args[2])
+            for other in set(cond.roster) - {call.args[0]}:
+                self.assertNotIn(other, call.args[2])
+
+    def test_board_keeps_leader_and_limits_secondary_context(self):
+        entries = [dict(agent_idx=i, round_idx=1, code=f"solution{i}" + str(i) * 17000,
+                        dev_valid=True, dev_score=3-i, board_note="note" * 500) for i in range(3)]
+        board = compact_board(entries, adapter(), 3)
+        self.assertIn(entries[0]["code"], board)
+        self.assertNotIn("solution1", board)
+        self.assertIn("Agent 2", board)
+        self.assertLess(len(board), 19000)
+
+    def test_worker_env_does_not_inherit_credentials(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy", "MY_SECRET": "dummy", "HTTP_PROXY": "dummy"}):
+            self.assertFalse({"OPENAI_API_KEY", "MY_SECRET", "HTTP_PROXY"} & candidate_env().keys())
+
+
+class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def setup_client(self, handler, **limits):
+        client = OpenRouterClient(base_url="http://localhost", api_key="EMPTY", **limits)
+        await client.aclose()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        client._cooldown = lambda *args: 0
+        client._disable_stream = True
+        return client
+
+    async def test_hard_post_limit_includes_retries(self):
+        attempts = []
+
+        def handler(request):
+            attempts.append(request)
+            return httpx.Response(503)
+
+        client = await self.setup_client(handler, max_calls=2)
+        with patch("swarm_diversity.client.asyncio.sleep", new_callable=AsyncMock):
+            with self.assertRaises(BudgetExceededError):
+                await client.complete("glm", "s", "u")
+        self.assertEqual(len(attempts), 2)
+
+    async def test_reserve_prevents_concurrent_overspend_and_does_not_drop_paid_slots(self):
+        payloads = []
+
+        async def handler(request):
+            payloads.append(json.loads(request.content))
+            await asyncio.sleep(0.005)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "note"}, "finish_reason": "stop"}]})
+
+        client = await self.setup_client(handler, max_usd=0.001, max_output_tokens=100, max_concurrency=4)
+        results = await asyncio.gather(*(client.complete("kimi", "s", "u") for _ in range(5)), return_exceptions=True)
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["max_tokens"], 100)
+        self.assertEqual(sum(isinstance(r, BudgetExceededError) for r in results), 4)
+        self.assertTrue(next(r for r in results if isinstance(r, LLMResponse)).usage_estimated)
+        self.assertEqual(client._in_progress, 0)
+
+    async def test_stream_and_short_notes_are_not_retried(self):
+        def handler(request):
+            event = {"choices": [{"delta": {"content": "note", "reasoning": "hidden"}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 850}}
+            return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
+        client = await self.setup_client(handler, max_calls=1, keep_reasoning=False)
+        client._disable_stream = False
+        result = await client.complete("deepseek", "s", "u")
+        self.assertEqual((result.content, result.reasoning, client.stats()["reported_tokens"]), ("note", "", 860))
+
+    async def test_auth_and_decoding_rejections_stop(self):
+        for status, exception in [(403, FatalAuthError), (400, RequestRejectedError)]:
+            client = await self.setup_client(lambda request: httpx.Response(status, text="unknown reasoning"))
+            with self.assertRaises(exception):
+                await client.complete("deepseek", "s", "u")
+            self.assertEqual(client.stats()["attempts"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

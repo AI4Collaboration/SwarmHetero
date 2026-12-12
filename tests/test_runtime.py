@@ -45,13 +45,51 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(run, "build_or_load_dataset_cache") as build, redirect_stdout(io.StringIO()) as stream:
             run.dispatch(run.parse_args(["--benchmark", "algotune", "--dry-run", "--tasks", "set_cover",
                                          "--out-dir", tmp]))
-            for preset in ("focus", "three_axis", "communication"):
+            for preset in ("screen", "focus", "three_axis", "communication"):
                 run.dispatch(run.parse_args(["--preset", preset, "--results-dir", tmp]))
             self.assertFalse(list(Path(tmp).iterdir()))
             build.assert_not_called()
             client.assert_not_called()
-            for count in ("84", "24,000", "33,600", "7,680"):
+            for count in ("84", "9,600", "24,000", "33,600", "7,680"):
                 self.assertIn(f"| {count} LLM calls", stream.getvalue())
+
+    def test_stages_are_strict_supersets_with_identical_assignments(self):
+        def slots(preset):
+            return {(s.name, task, s.condition(task, cid))
+                    for s in studies(preset, run.TASKS) for task in s.tasks for cid in s.conditions}
+        self.assertTrue(slots("screen") < slots("focus") < slots("three_axis"))
+        self.assertLess(slots("communication"), slots("three_axis"))
+
+    def test_interrupted_launch_then_resume_uses_exact_preview(self):
+        calls = []
+        fake = adapter()
+        fake.task_name = "adrs_cloudcast"
+
+        async def send(client, payload, use_stream, t0):
+            calls.append(payload["model"])
+            await asyncio.sleep(0.002)
+            return 200, None, "", "```python\nx = 1\n```", "", "stop", {
+                "prompt_tokens": 120, "completion_tokens": 50
+            }, "synthetic"
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as stream, \
+                patch.dict(os.environ, {"OPENAI_BASE_URL": "http://localhost", "OPENAI_API_KEY": "EMPTY"}), \
+                patch.object(OpenRouterClient, "_send_once", send), \
+                patch.object(OpenRouterClient, "_cooldown", return_value=0), \
+                patch.object(run.Evaluators, "adapter", new_callable=AsyncMock, return_value=fake):
+            common = ["--benchmark", "adrs", "--tasks", "adrs_cloudcast",
+                      "--conditions", "V3_N3_K3_DKG", "--out-dir", tmp, "--skip-preflight"]
+            with self.assertRaises(BudgetExceededError), patch("sys.stderr", io.StringIO()):
+                run.dispatch(run.parse_args([*common, "--execute", "--max-calls", "2"]))
+            self.assertEqual(len(calls), 2)
+            run.dispatch(run.parse_args([*common, "--dry-run"]))
+            self.assertIn("10 calls, 2 checkpointed slots", stream.getvalue())
+            run.dispatch(run.parse_args([*common, "--execute", "--max-calls", "10"]))
+            self.assertEqual(len(calls), 12)
+            self.assertTrue((Path(tmp) / "runs.jsonl.gz").exists())
+            with patch.object(run, "OpenRouterClient") as client:
+                run.dispatch(run.parse_args([*common, "--execute", "--max-calls", "10"]))
+                client.assert_not_called()
 
     def test_execution_needs_explicit_scope_and_budget(self):
         with patch("sys.stderr", io.StringIO()):

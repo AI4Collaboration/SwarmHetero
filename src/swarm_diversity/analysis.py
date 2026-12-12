@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.stats import wilcoxon
 
+from swarm_diversity.benchmarks.alphaevolve import ALPHAEVOLVE_16_TASKS
 from swarm_diversity.config import ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP
 from swarm_diversity.plan import AXES, run_status
 from swarm_diversity.swarm import iter_jsonl_records
@@ -305,6 +306,13 @@ def _axis_score(tag: str, row: dict[str, Any]) -> float | None:
     if tag == "ale":
         elo = row.get("priv_performance")
         return float(elo) if elo is not None and math.isfinite(elo) else None
+    if tag == "ae":
+        if row.get("sealed_valid") is False:
+            return 0.0
+        sc = row.get("sealed_score")
+        if row.get("sealed_valid") is True and sc is not None and math.isfinite(sc):
+            return float(sc)
+        return None
     # As in the historical ISO comparison, fall back to the 1x reference
     # for invalid *and* slower programs. An invalid answer cannot beat a valid one.
     if row.get("best_valid_ood") is False:
@@ -405,14 +413,32 @@ def _axis_benchmark(root: Path, tag: str, task_key: str, tasks: list[str]) -> di
     # The practical substitution question is a direct score comparison.
     # Balanced improvements over each intervention's own baseline are distinct.
     varied = {axis: means(ids) for axis, (ids, _) in arms.items()}
-    common = set.intersection(*(set(v) for v in varied.values()), set(means(neutral)))
+    neutral_means = means(neutral)
+    common = set.intersection(*(set(v) for v in varied.values()), set(neutral_means))
     recipes = {axis: {t: v[t] for t in common} for axis, v in varied.items()}
+    combo_means = means(groups["v3_n3r16_combo"])
+    # Recovery ratio Δ_a / Δ_weight on matched tasks; undefined when Δ_weight <= 0.
+    recovery = {}
+    for axis in ("prompt", "decoding"):
+        shared = sorted(deltas["weight"].keys() & deltas[axis].keys())
+        if not shared:
+            recovery[axis] = {"status": "TBD", "n": 0, "ratio": None}
+        else:
+            dw = fmean(deltas["weight"][t] for t in shared)
+            da = fmean(deltas[axis][t] for t in shared)
+            recovery[axis] = {"n": len(shared), "delta_axis": da, "delta_weight": dw,
+                              "ratio": (da / dw) if dw > 1e-9 else None}
+    metric_lbl = {"at": "ln(max(1, ood_speedup)), invalid=1x", "ale": "private Elo", "ae": "sealed OOD score"}[tag]
     return {
-        "metric": "ln(max(1, ood_speedup)), invalid=1x" if tag == "at" else "private Elo",
+        "metric": metric_lbl,
         "direct_comparisons": {
             f"family_vs_{axis}": _contrast(recipes["weight"], recipes[axis])
             for axis in ("prompt", "decoding")
+        } | {
+            "family_vs_combined": _contrast(varied["weight"], combo_means),
+            "combined_vs_neutral": _contrast(combo_means, neutral_means),
         },
+        "recovery_rate": recovery,
         "complete_focus_tasks": sorted(set.intersection(*(set(d) for d in deltas.values()))),
         "coverage": coverage, "gains": gains,
         "weight_minus_prompt": _contrast(deltas["weight"], deltas["prompt"]),
@@ -430,8 +456,9 @@ def run_three_axis(results_dir: Path = REPO_ROOT / "runs/r0") -> dict[str, Any]:
     Positive weight-minus-alternative gaps favor cross-family diversity.
     """
     return {
-        "AlgoTune": _axis_benchmark(results_dir, "at", "task_name", ALGOTUNE_SCALE12_NAMES),
+        "AlphaEvolve": _axis_benchmark(results_dir, "ae", "task_name", ALPHAEVOLVE_16_TASKS),
         "ALE-Bench": _axis_benchmark(results_dir, "ale", "problem_id", ALE_SCALE8_TASKS),
+        "AlgoTune": _axis_benchmark(results_dir, "at", "task_name", ALGOTUNE_SCALE12_NAMES),
     }
 
 

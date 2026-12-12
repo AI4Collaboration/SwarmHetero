@@ -1,27 +1,26 @@
 # SwarmHetero
 
-**At the same number of model calls, can varying prompts or temperature within one model family match the performance of mixing families?**
+**RQ1: How much does model heterogeneity matter in LLM swarms? RQ2: To what extent can prompt and decoding heterogeneity substitute for it?**
 
 ## Settings
 
-SwarmHetero compares teams of DeepSeek, Kimi and GLM agents on tasks with automatic evaluators. Agents see a shared board of code, feedback and notes from earlier rounds. Model names are hidden and no one assigns roles.
+SwarmHetero compares self-organizing teams of DeepSeek, Kimi and GLM agents on tasks with automatic evaluators. Agents interact through an anonymized shared board of code, dev scores, notes and failure tags from earlier rounds. Model identities are hidden and no roles or workflows are assigned.
 
-The main comparison uses **3 agents × 16 rounds** on 12 AlgoTune and 8 ALE-Bench tasks. It compares one agent per family against three copies of one model using different prompts or temperatures. Fixed-prompt and fixed-temperature controls separate the effect of diversity from the quality of any single setting. Communication and team size are secondary checks.
+- **RQ1 (Historical V3 study, 1,695 runs across 100 tasks):** Measures model-family heterogeneity ($K_w = 1 \to 2 \to 3$), swarm scaling ($N = 3 \to 18$), and 48-call width-vs-depth trade-offs across ADRS (4), AlphaEvolve (16), AlgoTune (55) and ALE-Bench (25).
+- **RQ2 (Gated substitution study, 3 agents × 16 rounds):** Defaults to **AlphaEvolve-16 + ALE-Bench-8 (24 tasks)** where cross-family diversity has strong verified effects (`p = 0.0245` and `p = 0.0156`), zero repeated-input caching artifacts, and fast deterministic verification. Starts with a 10-condition `screen` (240 runs), gating fixed-prompt (`controls_prompt`), fixed-temperature (`controls_decode`), and 3-condition `combined` runs on observed gains.
 
 Preview locally without a key or model calls (Python 3.10+, Linux):
 
 ```bash
 bash scripts/setup_env.sh
-.venv/bin/python scripts/run.py --preset screen --tasks graph_coloring_assign ahc002 --dry-run
+.venv/bin/python scripts/run.py --preset screen --dry-run
 ```
 
-The runner only sends requests with `--execute` and an explicit budget. See the [experiment guide](docs/GUIDE.md) for controls, costs, isolation and resume behavior.
+The runner only sends requests with `--execute` and an explicit budget. See the [experiment guide](docs/GUIDE.md) for controls, staged presets, isolation and resume behavior.
 
 ## Findings
 
-**Whether prompts or temperature can substitute for mixing families is still open.** The following results come from the earlier V3 study, not the new comparison.
+**RQ2 (prompt and decoding substitution) is open and ready to run.** The following results come from the completed V3 study for RQ1:
 
-- Across [100 tasks](results/v3_analysis/v3_meta.json) from ADRS, AlphaEvolve, AlgoTune and ALE-Bench, teams of three agents over four rounds averaged **43.8, 56.3 and 57.1** with one, two and three families, respectively. The difference between two and three was inconclusive (*p* = 0.65).
-- On a [40-task subset](results/v3_analysis/v3_iso_meta.json), three families scored **71.6 vs. 49.5** for the average single-family team at 3 × 16. The 28-task communication comparison did not establish that mixing families changed the benefit of sharing a board (*p* = 0.135).
-
-Scores are normalized from 0 to 100 within each task and comparison. The archive includes failed requests, and the old AlgoTune timer reused inputs. New runs time fresh inputs and stay separate from historical scores.
+- Across [100 tasks](results/v3_analysis/v3_meta.json) at 3 agents × 4 rounds, mean 0–100 normalized OOD scores rose from **43.8** ($K_w=1$) to **56.3** ($K_w=2$, $p = 3.1 \times 10^{-5}$) and **57.1** ($K_w=3$, $p = 6.2 \times 10^{-4}$); the difference between two and three families was inconclusive ($p = 0.65$).
+- Across [40 tasks](results/v3_analysis/v3_iso_meta.json) at 3 agents × 16 rounds, three families scored **71.6 vs. 49.5** ($p = 4.4 \times 10^{-5}$) on archived timings, and **69.8 vs. 50.1** (**+19.7**, 27W–12L, $p = 3.2 \times 10^{-4}$) after offline single-shot [`fresh_v2` re-evaluation](results/v3_analysis/algotune_fresh_v2_audit.json) of all 192 historical AlgoTune-12 champions (removing repeated-input memoization: `N=3×R=16` OOD `73.9×` vs. `48.3×`, Test `106.4×`). Verified gains also hold on ALE-Bench-8 (**+455 Elo**, $p = 0.0156$) and AlphaEvolve-16 ($p = 0.0245$). The 28-task communication interaction was not statistically significant ($p = 0.135$).

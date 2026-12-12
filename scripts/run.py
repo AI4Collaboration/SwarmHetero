@@ -24,7 +24,7 @@ from swarm_diversity.benchmarks.algotune import build_or_load_dataset_cache
 from swarm_diversity.client import BudgetExceededError, FatalAuthError, OpenRouterClient, RequestRejectedError
 from swarm_diversity.config import CONDITIONS_BY_ID, REPO_ROOT, RESULTS_DIR, SUITE_ID_MAP, TASKS_BY_NAME
 from swarm_diversity.plan import (
-    FOCUSED, SCALE, TASKS, Plan, Study, consolidate, plan, protocol_id, studies,
+    FOCUSED, PRIMARY_FOCUSED_BENCHMARKS, SCALE, TASKS, Plan, Study, consolidate, plan, protocol_id, studies,
 )
 from swarm_diversity.progress import RunJournal
 from swarm_diversity.swarm import acquire_runner_lock, run_swarm
@@ -32,7 +32,8 @@ from swarm_diversity.swarm import acquire_runner_lock, run_swarm
 
 def select(args) -> list[Study]:
     if not args.benchmark:
-        return studies(args.preset, args.benchmarks or TASKS, args.tasks)
+        default_bms = PRIMARY_FOCUSED_BENCHMARKS if args.preset in FOCUSED else TASKS
+        return studies(args.preset, args.benchmarks or default_bms, args.tasks)
     bm = args.benchmark
     if args.task_suite and args.task_suite not in {
         "algotune": ("scale12", "all55"), "alebench": ("scale8", "fast25")
@@ -266,7 +267,7 @@ def parse_args(argv=None):
     if min(args.slot_retries, args.cpu_core, args.repeat_id, args.max_calls or 0) < 0:
         ap.error("Retry, core index, repeat ID and call budget cannot be negative")
     if not args.benchmark:
-        args.preset = args.preset or "focus"
+        args.preset = args.preset or "screen"
     return args
 
 

@@ -1,19 +1,25 @@
 # SwarmHetero experiment guide
 
-## 1. One question, staged comparisons
+## 1. Two research questions, staged comparisons
 
-Can one model family with varied prompts or temperatures match a team of three different model families? Hold the task, board protocol, three agents and 16 rounds fixed. The experiment matches **48 call slots**, not dollars, successful requests, token counts or FLOPs. Each agent sees prior rounds only. No workflow, leader or handoff is prescribed.
+1. **RQ1 (How much does heterogeneity matter?):** How does mixing equal-strength open-weight model families ($K_w = 1 \to 2 \to 3$) change performance across swarm size, interaction depth, and matched call budgets?
+2. **RQ2 (To what extent can prompt and decoding heterogeneity substitute for weight heterogeneity?):** At the regime where cross-family diversity shows a clear, verified effect (**3 agents × 16 rounds**, 48 call slots), how much of that gain can a single model family recover by varying prompt preferences or sampling temperatures?
 
-Start with a subset to check the harness, then extend the same output root. The stages overlap; their costs are **not additive**.
+The default RQ2 pool uses **AlphaEvolve-16 + ALE-Bench-8 (24 tasks)** because both show strong, clean cross-family effects at 3 × 16 (`p = 0.0245` and `p = 0.0156`) with fast deterministic evaluators and zero repeated-input caching artifacts. AlgoTune-12 (under the fixed `fresh_v2` timer) can be opted in with `--benchmarks alphaevolve alebench algotune`.
 
-| Preset | Conditions per task | Calls on 20 tasks before retries | What it answers |
+Run in gated stages into the same output root so earlier runs are automatically reused:
+
+| Preset | Conditions per task | Calls on 24 tasks before retries | Gate / Purpose |
 |---|---:|---:|---|
-| `screen` | 10 | 9,600 | Direct comparison of the three approaches plus the neutral single-family controls |
-| `focus` (default preview) | 25 | 24,000 | Adds all matched fixed-prompt and fixed-temperature controls |
-| `communication` | 8 | 7,680 | Neutral teams with and without a shared board |
-| `three_axis` | 35 | 33,600 | Extends `focus` with six mixed-family prompt conditions and four independent controls |
+| `screen` (default preview) | 10 | 11,520 | Direct comparison: `3×Homo`, `1×DKG`, `3×Prompt-Het`, `3×Decode-Het` |
+| `controls_prompt` | 9 | 10,368 | Fixed-prompt controls (`D/K/G × explore/optimize/audit`); run **only** if Prompt beats Homo in `screen` |
+| `controls_decode` | 6 | 6,912 | Fixed-temperature controls (`T=0.1, 0.9`, reusing `T=0.4` from `neutral`); run **only** if Decode beats Homo in `screen` |
+| `combined` | 3 | 3,456 | Combined `Prompt + Decoding` ceiling (1 run per family, rotated by task); run **only** if single-axis partially recovers |
+| `focus` | 25 | 28,800 | Full `screen + controls_prompt + controls_decode` |
+| `communication` | 8 | 9,216 | Neutral teams with and without a shared board (`v3_n3_r16` vs. `v3_i3_r16`) |
+| `three_axis` | 38 | 43,776 | Full matrix (`focus + 6 DKG prompt + 4 independent + 3 combined`) |
 
-**Main outcome.** Compare the mixed-family neutral team to (a) single-family teams using varied prompts and (b) single-family teams using varied temperatures, averaging equally over the three possible single families. `direct_comparisons` uses the same tasks for both comparisons. A nonsignificant difference does not establish equivalence. Specify a meaningful tolerance for each benchmark before making a non-inferiority claim.
+**Main outcome.** Compare the mixed-family neutral team to (a) single-family teams using varied prompts and (b) single-family teams using varied temperatures, averaging equally over the three possible single families. `direct_comparisons` uses the same tasks for both comparisons, and `recovery_rate` reports $\Delta_a / \Delta_{\mathrm{weight}}$ on matched tasks when $\Delta_{\mathrm{weight}} > 0$ (`null` otherwise). A nonsignificant difference does not establish equivalence. Specify a meaningful tolerance for each benchmark before making a non-inferiority claim.
 
 **How to attribute a gain.** Compare each varied condition against its own balanced baseline on the same tasks:
 
@@ -41,9 +47,11 @@ Use Linux, Python 3.10+, `uv`, a C++ compiler and Python development headers. Li
 
 ```bash
 # Previews: no key, dataset provisioning or model calls.
-.venv/bin/python scripts/run.py --preset screen --tasks graph_coloring_assign ahc002 --dry-run
-.venv/bin/python scripts/run.py --preset focus --dry-run
-.venv/bin/python scripts/run.py --preset wave2 --dry-run
+.venv/bin/python scripts/run.py --preset screen --tasks ae_circle_packing_square ahc002 --dry-run
+.venv/bin/python scripts/run.py --preset screen --dry-run
+.venv/bin/python scripts/run.py --preset controls_prompt --dry-run
+.venv/bin/python scripts/run.py --preset controls_decode --dry-run
+.venv/bin/python scripts/run.py --preset combined --dry-run
 
 # Read completed comparisons, or count board characters on archived trajectories.
 .venv/bin/python -m swarm_diversity.analysis three_axis --results-dir runs/r0

@@ -25,8 +25,11 @@ SHORT = dict(adrs="adrs", alphaevolve="ae", algotune="at", alebench="ale")
 ISO = {"i12": "v3_i12_r4", "n6r8": "v3_n6_r8", "n3r16": "v3_n3_r16",
        "n24r2": "v3_n24_r2", "n48r1": "v3_n48_r1", "s1r48": "v3_s1_r48"}
 AXES = {"neutral": "v3_n3_r16", "decode": "v3_n3r16_decode",
-        "prompt_p1": "v3_n3r16_prompt_p1", "independent": "v3_i3_r16"}
-FOCUSED = {"screen", "focus", "communication", "three_axis"}
+        "prompt_p1": "v3_n3r16_prompt_p1", "combined": "v3_n3r16_combined",
+        "independent": "v3_i3_r16"}
+PRIMARY_FOCUSED_BENCHMARKS = ("alphaevolve", "alebench")
+FOCUSED_BENCHMARKS = ("alphaevolve", "alebench", "algotune")
+FOCUSED = {"screen", "controls_prompt", "controls_decode", "combined", "focus", "communication", "three_axis"}
 
 
 @dataclass(frozen=True)
@@ -70,18 +73,29 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
         if preset == "smoke":
             task = "ae_erdos_minimum_overlap" if bm == "alphaevolve" else TASKS[bm][0]
             add(bm, "v3_n3", f"smoke_{sh}", [task], ["V3_N3_K1_DDD", "V3_N3_K3_DKG"])
-        if preset in FOCUSED and bm in ("algotune", "alebench"):
+        if preset in FOCUSED and bm in FOCUSED_BENCHMARKS:
             for tag, suite in AXES.items():
-                if preset in ("screen", "focus") and tag == "independent":
+                if preset == "screen" and tag not in ("neutral", "decode", "prompt_p1"):
+                    continue
+                if preset == "controls_prompt" and tag != "prompt_p1":
+                    continue
+                if preset == "controls_decode" and tag != "decode":
+                    continue
+                if preset == "combined" and tag != "combined":
+                    continue
+                if preset == "focus" and tag not in ("neutral", "decode", "prompt_p1"):
                     continue
                 if preset == "communication" and tag not in ("neutral", "independent"):
                     continue
                 ids = SUITE_ID_MAP[suite]
                 if preset == "screen" and tag in ("prompt_p1", "decode"):
-                    # Compare the deployed recipes first; no causal prompt or
-                    # temperature effect is estimable until the fixed arms exist.
+                    # Compare the deployed recipes first; run fixed controls only for promising axes.
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].group_tag in
                            {"v3_n3r16_tdiv", "v3_n3r16_kw1_kp3"}]
+                elif preset == "controls_prompt":
+                    ids = [c for c in ids if CONDITIONS_BY_ID[c].group_tag == "v3_n3r16_kw1_kp1"]
+                elif preset == "controls_decode":
+                    ids = [c for c in ids if CONDITIONS_BY_ID[c].group_tag in {"v3_n3r16_t01", "v3_n3r16_t09"}]
                 elif preset == "focus" and tag == "prompt_p1":
                     # Only single-family prompt controls are needed for substitution.
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 1]

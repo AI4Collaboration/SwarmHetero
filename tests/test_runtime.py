@@ -45,19 +45,22 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(run, "build_or_load_dataset_cache") as build, redirect_stdout(io.StringIO()) as stream:
             run.dispatch(run.parse_args(["--benchmark", "algotune", "--dry-run", "--tasks", "set_cover",
                                          "--out-dir", tmp]))
-            for preset in ("screen", "focus", "three_axis", "communication"):
+            for preset in ("screen", "controls_prompt", "controls_decode", "combined", "focus", "three_axis", "communication"):
                 run.dispatch(run.parse_args(["--preset", preset, "--results-dir", tmp]))
             self.assertFalse(list(Path(tmp).iterdir()))
             build.assert_not_called()
             client.assert_not_called()
-            for count in ("84", "9,600", "24,000", "33,600", "7,680"):
+            # Default RQ2 task pool is AlphaEvolve-16 + ALE-Bench-8 = 24 tasks at N=3, R=16 (48 calls/run).
+            for count in ("84", "11,520", "10,368", "6,912", "3,456", "28,800", "43,776", "9,216"):
                 self.assertIn(f"| {count} LLM calls", stream.getvalue())
 
     def test_stages_are_strict_supersets_with_identical_assignments(self):
         def slots(preset):
             return {(s.name, task, s.condition(task, cid))
-                    for s in studies(preset, run.TASKS) for task in s.tasks for cid in s.conditions}
+                    for s in studies(preset, run.PRIMARY_FOCUSED_BENCHMARKS) for task in s.tasks for cid in s.conditions}
         self.assertTrue(slots("screen") < slots("focus") < slots("three_axis"))
+        self.assertEqual(slots("screen") | slots("controls_prompt") | slots("controls_decode"), slots("focus"))
+        self.assertLess(slots("combined"), slots("three_axis"))
         self.assertLess(slots("communication"), slots("three_axis"))
 
     def test_interrupted_launch_then_resume_uses_exact_preview(self):

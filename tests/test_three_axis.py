@@ -13,13 +13,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarm_diversity.analysis import run_three_axis
+from swarm_diversity.benchmarks.alphaevolve import ALPHAEVOLVE_16_TASKS
 from swarm_diversity.config import (
     ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID, PROMPT_POSTURES, SUITE_ID_MAP,
 )
 
 SUITES = {
     "neutral": "v3_n3_r16", "prompt_p1": "v3_n3r16_prompt_p1",
-    "decode": "v3_n3r16_decode", "independent": "v3_i3_r16",
+    "decode": "v3_n3r16_decode", "combined": "v3_n3r16_combined", "independent": "v3_i3_r16",
 }
 
 
@@ -31,20 +32,23 @@ def _write(root, directory, records):
             f.write(json.dumps(record) + "\n")
 
 
-def _block(source, task, ale=False):
-    # Scores in log2 units for AlgoTune and with reversed sign in Elo for ALE.
+def _block(source, task, kind="at"):
+    # Scores in log2 units for AlgoTune, raw units for AlphaEvolve, and reversed sign in Elo for ALE.
     # The old confounded prompt diagonal averages 9, but all nine controls average 3.
     values = {
         "neutral": [0, 0, 0, 6],
         "decode": [5, 5, 5, 0, 3, 1, 4, 2, 5],
         "prompt_p1": [9, 0, 0, 0, 9, 0, 0, 0, 9, 4, 4, 4, 2, 2, 2, 1, 3, 8],
+        "combined": [5.5, 5.5, 5.5],
         "independent": [0, 0, 0, 1],
     }
     rows = []
     for cid, score in zip(SUITE_ID_MAP[SUITES[source]], values[source], strict=True):
         row = dict(condition_id=cid, swarm_size=3, rounds=16, total_calls=48, mode=CONDITIONS_BY_ID[cid].mode)
-        if ale:
+        if kind == "ale":
             row.update(problem_id=task, priv_performance=1000 - score)
+        elif kind == "ae":
+            row.update(task_name=task, sealed_valid=True, sealed_score=float(score))
         else:
             row.update(task_name=task, best_valid_ood=True, ood_speedup=2**score)
         rows.append(row)
@@ -54,15 +58,15 @@ def _block(source, task, ale=False):
 class ThreeAxisTests(unittest.TestCase):
     def test_crossing_and_call_budget(self):
         suites = {s: [CONDITIONS_BY_ID[c] for c in SUITE_ID_MAP[k]] for s, k in SUITES.items()}
-        self.assertEqual([len(s) for s in suites.values()], [4, 18, 9, 4])
-        self.assertEqual(len({c.condition_id for s in suites.values() for c in s}), 35)
+        self.assertEqual([len(s) for s in suites.values()], [4, 18, 9, 3, 4])
+        self.assertEqual(len({c.condition_id for s in suites.values() for c in s}), 38)
         for source, suite in suites.items():
             for c in suite:
                 self.assertEqual((len(c.roster), c.swarm_size, c.rounds), (3, 3, 16))
                 self.assertEqual(c.mode, "independent" if source == "independent" else "blackboard")
-                if source != "decode":
+                if source not in ("decode", "combined"):
                     self.assertEqual(c.get_temperatures(), (0.4,) * 3)
-                if source != "prompt_p1":
+                if source not in ("prompt_p1", "combined"):
                     self.assertEqual(c.get_prompt_postures(), ("",) * 3)
         self.assertEqual([c.roster for c in suites["independent"]], [c.roster for c in suites["neutral"]])
 
@@ -92,18 +96,23 @@ class ThreeAxisTests(unittest.TestCase):
                         row["emergent"] = {"k_valid_r1": 2, "k_valid_r16": 1}
                     at[-1]["emergent"]["rho_persist"] = 0.75
                 _write(Path(td), f"v3_three_axis_at_{source}", at)
-                _write(Path(td), f"v3_three_axis_ale_{source}", _block(source, ALE_SCALE8_TASKS[0], ale=True))
+                _write(Path(td), f"v3_three_axis_ae_{source}", _block(source, ALPHAEVOLVE_16_TASKS[0], kind="ae"))
+                _write(Path(td), f"v3_three_axis_ale_{source}", _block(source, ALE_SCALE8_TASKS[0], kind="ale"))
             result = run_three_axis(Path(td))
-        for name, unit in (("AlgoTune", math.log(2)), ("ALE-Bench", -1)):
+        for name, unit in (("AlgoTune", math.log(2)), ("AlphaEvolve", 1.0), ("ALE-Bench", -1)):
             bm = result[name]
             for axis, expected in {"weight": 6, "prompt": 1, "decoding": 5 - 5 / 3}.items():
                 self.assertEqual(bm["gains"][axis]["n"], 1)
                 self.assertAlmostEqual(bm["gains"][axis]["delta"], expected * unit)
             self.assertAlmostEqual(bm["weight_minus_prompt"]["delta"], 5 * unit)
             self.assertAlmostEqual(bm["weight_minus_decoding"]["delta"], (1 + 5 / 3) * unit)
+            self.assertAlmostEqual(bm["direct_comparisons"]["family_vs_combined"]["delta"], 0.5 * unit)
+            self.assertAlmostEqual(bm["direct_comparisons"]["combined_vs_neutral"]["delta"], 5.5 * unit)
             self.assertAlmostEqual(bm["weight_x_prompt_did"]["delta"], unit)
             self.assertAlmostEqual(bm["independent_weight"]["delta"], unit)
             self.assertAlmostEqual(bm["weight_x_board_did"]["delta"], 5 * unit)
+        self.assertAlmostEqual(result["AlphaEvolve"]["recovery_rate"]["prompt"]["ratio"], 1 / 6)
+        self.assertIsNone(result["ALE-Bench"]["recovery_rate"]["prompt"]["ratio"])  # undefined when delta_weight <= 0
         self.assertEqual(result["AlgoTune"]["coverage"]["neutral"]["invalid_ood"], 1)
         self.assertEqual(result["AlgoTune"]["gains"]["weight"]["rho_persist"]["delta"], 0.25)
         self.assertEqual(result["ALE-Bench"]["gains"]["weight"]["rho_persist"]["status"], "TBD")
@@ -151,7 +160,7 @@ class ThreeAxisTests(unittest.TestCase):
     def test_paired_inference_and_ambiguous_records(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            rows = [r for t in ALE_SCALE8_TASKS for r in _block("neutral", t, ale=True)]
+            rows = [r for t in ALE_SCALE8_TASKS for r in _block("neutral", t, kind="ale")]
             _write(root, "v3_three_axis_ale_neutral", rows)
             gain = run_three_axis(root)["ALE-Bench"]["gains"]["weight"]
             self.assertEqual(gain["n"], 8)

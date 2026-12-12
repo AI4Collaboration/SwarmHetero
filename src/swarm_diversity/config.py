@@ -187,6 +187,12 @@ V3_N3R16_PROMPT_P1_CONDITIONS: list[ConditionSpec] = [
                   "v3_n3r16_kw3_kp3", prompt_postures=_P1_TRIO[i:] + _P1_TRIO[:i])
     for i, suffix in enumerate(("", "_ROT1", "_ROT2"))
 ]
+# Optional combined Prompt + Decoding ceiling on single-family teams (1 run per family, rotated by task index).
+V3_N3R16_COMBINED_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec(f"V3_N3R16_K1_{k}3_COMBO", 1, 3, (_F[k],) * 3, "blackboard", 16,
+                  "v3_n3r16_combo", temperatures=(0.9, 0.4, 0.1), prompt_postures=_P1_TRIO)
+    for k in ("D", "K", "G")
+]
 
 # Legacy V2 4-Family Archive Suites (kept for reproducing results/*_swarm & results/*_n16)
 SWARM_N4_CONDITIONS: list[ConditionSpec] = [
@@ -219,6 +225,7 @@ _SUITES: dict[str, list[ConditionSpec]] = {
     "v3_s1_r48": V3_S1_R48_CONDITIONS,
     "v3_n3r16_decode": V3_N3R16_DECODE_CONDITIONS,
     "v3_n3r16_prompt_p1": V3_N3R16_PROMPT_P1_CONDITIONS,
+    "v3_n3r16_combined": V3_N3R16_COMBINED_CONDITIONS,
 }
 SUITE_ID_MAP: dict[str, list[str]] = {k: [c.condition_id for c in v] for k, v in _SUITES.items()}
 ALL_CONDITIONS: list[ConditionSpec] = (
@@ -226,6 +233,6 @@ ALL_CONDITIONS: list[ConditionSpec] = (
     + V3_N3_CONDITIONS + V3_N6_CONDITIONS + V3_N12_CONDITIONS + V3_N18_CONDITIONS
     + V3_I12_R4_CONDITIONS + V3_N6_R8_CONDITIONS + V3_N3_R16_CONDITIONS + V3_I3_R16_CONDITIONS
     + V3_N48_R1_CONDITIONS + V3_N24_R2_CONDITIONS + V3_S1_R48_CONDITIONS
-    + V3_N3R16_DECODE_CONDITIONS + V3_N3R16_PROMPT_P1_CONDITIONS
+    + V3_N3R16_DECODE_CONDITIONS + V3_N3R16_PROMPT_P1_CONDITIONS + V3_N3R16_COMBINED_CONDITIONS
 )
 CONDITIONS_BY_ID: dict[str, ConditionSpec] = {c.condition_id: c for c in ALL_CONDITIONS}

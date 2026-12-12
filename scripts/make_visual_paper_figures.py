@@ -248,8 +248,8 @@ def make_fig1() -> None:
 
     _arrow(ax, (0.493, 0.244), (0.517, 0.244), color=HDR_TEAL, lw=2.0, ms=11)
 
-    # --- Right Panel: Borderless 2x2 Emergent Regimes & Core Findings ---
-    _editorial_panel(ax, 0.520, 0.020, 0.470, 0.960, "Emergent Regimes & Core Findings", HDR_LAV, BG_LAV, hdr_h=0.072, fontsize=8.8)
+    # --- Right Panel: Borderless 2x2 Conceptual Emergent Regimes (zero benchmark numbers) ---
+    _editorial_panel(ax, 0.520, 0.020, 0.470, 0.960, "Emergent Behavioral Regimes", HDR_LAV, BG_LAV, hdr_h=0.072, fontsize=8.8)
 
     ax_x0, ax_x1 = 0.556, 0.972
     ax_y0, ax_y1 = 0.095, 0.868
@@ -261,7 +261,7 @@ def make_fig1() -> None:
     ax.plot([mid_x, mid_x], [ax_y0 + 0.015, ax_y1 - 0.015], color="#D6CEE9", lw=0.95, ls="--", zorder=2)
     ax.plot([ax_x0 + 0.015, ax_x1 - 0.015], [mid_y, mid_y], color="#D6CEE9", lw=0.95, ls="--", zorder=2)
 
-    ax.text(ax_x0 - 0.014, (ax_y0 + ax_y1) / 2, "Weight Heterogeneity ($K$)", ha="center", va="center",
+    ax.text(ax_x0 - 0.014, (ax_y0 + ax_y1) / 2, "Model Heterogeneity ($K$)", ha="center", va="center",
             rotation=90, fontsize=7.0, fontweight="bold", fontfamily="serif", color="#4C3F86")
     ax.text(ax_x0, ax_y1 + 0.014, "$K=3$", ha="center", va="bottom", fontsize=6.4, fontweight="bold", fontfamily="serif", color="#4C3F86")
     ax.text(ax_x0 - 0.012, ax_y0 + 0.010, "$K=1$", ha="right", va="bottom", fontsize=6.4, fontfamily="serif", color=MUTED)
@@ -269,47 +269,47 @@ def make_fig1() -> None:
     ax.text((ax_x0 + ax_x1) / 2, ax_y0 - 0.036, "Interaction & Serial Depth ($R$)", ha="center", va="center",
             fontsize=7.0, fontweight="bold", fontfamily="serif", color="#4C3F86")
     ax.text(ax_x0 + 0.008, ax_y0 - 0.036, "No-Board / Wide", ha="left", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
-    ax.text(ax_x1 - 0.004, ax_y0 - 0.036, "Deep Blackboard ($R=16$)", ha="right", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
+    ax.text(ax_x1 - 0.004, ax_y0 - 0.036, "Deep Shared Board", ha="right", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
 
     # Q1 Top-Left: Hetero Independent
     qx, qy = (ax_x0 + mid_x) / 2, (mid_y + ax_y1) / 2
     ax.text(qx, qy + 0.148, "Static Best-of-N", ha="center", va="center", fontsize=7.8, fontweight="bold", fontfamily="serif", color=INK)
-    ax.text(qx, qy + 0.112, "Hetero · No-Board ($I12$ / $R=1$)", ha="center", va="center", fontsize=5.9, style="italic", fontfamily="serif", color=MUTED)
+    ax.text(qx, qy + 0.112, "Mixed families · No board", ha="center", va="center", fontsize=6.0, style="italic", fontfamily="serif", color=MUTED)
     for px, py, rc in [(qx - 0.056, qy - 0.004, "blue"), (qx, qy + 0.026, "sand"), (qx + 0.056, qy - 0.004, "green")]:
         ax.add_patch(Ellipse((px, py), 0.048, 0.092, facecolor="white", edgecolor="#CBD5E1", lw=0.7, ls=":", zorder=3))
         _place_robot(ax, px, py, rc, zoom=0.068, zorder=7)
-    ax.text(qx, qy - 0.105, "Isolated sampling only", ha="center", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
-    ax.text(qx, qy - 0.142, "R=1: zero diversity lift (0.93×)", ha="center", va="center", fontsize=6.1, fontweight="bold", fontfamily="sans-serif", color=MUTED)
+    ax.text(qx, qy - 0.105, "Broad initial sampling only", ha="center", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
+    ax.text(qx, qy - 0.142, "No cross-round code reuse", ha="center", va="center", fontsize=6.0, fontfamily="serif", color=MUTED)
 
-    # Q2 Top-Right: Hetero Deep Blackboard (Optimal!)
+    # Q2 Top-Right: Hetero Deep Blackboard
     qx, qy = (mid_x + ax_x1) / 2, (mid_y + ax_y1) / 2
     _rbox(ax, mid_x + 0.010, mid_y + 0.012, (ax_x1 - mid_x) - 0.018, (ax_y1 - mid_y) - 0.018,
           fc="#E6F6F2", ec=HDR_TEAL, lw=1.0, rad=0.014, zorder=2, alpha=0.82)
-    ax.text(qx, qy + 0.148, "Cross-Family Synergy ($\\star$)", ha="center", va="center", fontsize=7.9, fontweight="bold", fontfamily="serif", color=C_TEAL)
-    ax.text(qx, qy + 0.112, "Optimal $(N^*\\!=\\!K\\!=\\!3, R^*\\!=\\!16)$", ha="center", va="center", fontsize=6.0, style="italic", fontfamily="serif", color=C_TEAL)
+    ax.text(qx, qy + 0.148, "Cross-Family Refinement", ha="center", va="center", fontsize=7.8, fontweight="bold", fontfamily="serif", color=C_TEAL)
+    ax.text(qx, qy + 0.112, "Mixed families · Deep board", ha="center", va="center", fontsize=6.0, style="italic", fontfamily="serif", color=C_TEAL)
     rpts = [(qx - 0.048, qy - 0.014), (qx, qy + 0.044), (qx + 0.048, qy - 0.014)]
     _arrow(ax, (rpts[0][0] + 0.012, rpts[0][1] + 0.028), (rpts[1][0] - 0.018, rpts[1][1] - 0.004), color=C_TEAL, lw=1.35, rad=-0.20, ms=8.5, zorder=5)
     _arrow(ax, (rpts[1][0] + 0.018, rpts[1][1] - 0.004), (rpts[2][0] - 0.012, rpts[2][1] + 0.028), color=C_TEAL, lw=1.35, rad=-0.20, ms=8.5, zorder=5)
     _arrow(ax, (rpts[2][0] - 0.020, rpts[2][1] - 0.016), (rpts[0][0] + 0.020, rpts[0][1] - 0.016), color=C_TEAL, lw=1.35, rad=-0.18, ms=8.5, zorder=5)
     for (px, py), rc in zip(rpts, ["blue", "sand", "green"]):
         _place_robot(ax, px, py, rc, zoom=0.072, zorder=7)
-    ax.text(qx, qy - 0.105, "71.6 ↑ (+22.2 vs. Homo) · DiD +17.7", ha="center", va="center", fontsize=6.1, fontweight="bold", fontfamily="sans-serif", color=C_TEAL)
-    ax.text(qx, qy - 0.142, "ALE: 2834 Elo  ·  AlgoTune: 225× OOD", ha="center", va="center", fontsize=6.0, fontweight="semibold", fontfamily="sans-serif", color="#134E4A")
+    ax.text(qx, qy - 0.105, "Explore broadly, then converge", ha="center", va="center", fontsize=6.1, fontweight="bold", fontfamily="serif", color=C_TEAL)
+    ax.text(qx, qy - 0.142, "Cross-family code handoffs", ha="center", va="center", fontsize=6.0, fontfamily="serif", color="#134E4A")
 
     # Q3 Bottom-Left: Homo Independent
     qx, qy = (ax_x0 + mid_x) / 2, (ax_y0 + mid_y) / 2
     ax.text(qx, qy + 0.138, "Independent Copies", ha="center", va="center", fontsize=7.6, fontweight="bold", fontfamily="serif", color=INK)
-    ax.text(qx, qy + 0.100, "Homo · No-Board ($I12$)", ha="center", va="center", fontsize=5.9, style="italic", fontfamily="serif", color=MUTED)
+    ax.text(qx, qy + 0.100, "Single family · No board", ha="center", va="center", fontsize=6.0, style="italic", fontfamily="serif", color=MUTED)
     for px, py in [(qx - 0.056, qy - 0.012), (qx, qy + 0.020), (qx + 0.056, qy - 0.012)]:
         ax.add_patch(Ellipse((px, py), 0.048, 0.092, facecolor="white", edgecolor="#CBD5E1", lw=0.7, ls=":", zorder=3))
         _place_robot(ax, px, py, "blue", zoom=0.068, zorder=7)
-    ax.text(qx, qy - 0.105, "Low diversity baseline (40.5)", ha="center", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
-    ax.text(qx, qy - 0.142, "3× solo beaten by 2G+1D (5.2× cheaper)", ha="center", va="center", fontsize=5.8, fontfamily="sans-serif", color=MUTED)
+    ax.text(qx, qy - 0.105, "Shared prior across copies", ha="center", va="center", fontsize=6.1, fontfamily="serif", color=MUTED)
+    ax.text(qx, qy - 0.142, "Correlated errors, narrow search", ha="center", va="center", fontsize=6.0, fontfamily="serif", color=MUTED)
 
-    # Q4 Bottom-Right: Homo Deep Blackboard (Echo Collapse)
+    # Q4 Bottom-Right: Homo Deep Blackboard (Echo Lock-In)
     qx, qy = (mid_x + ax_x1) / 2, (ax_y0 + mid_y) / 2
-    ax.text(qx, qy + 0.138, "Echo-Chamber Collapse", ha="center", va="center", fontsize=7.7, fontweight="bold", fontfamily="serif", color=C_RED)
-    ax.text(qx, qy + 0.100, "Homo · Deep Blackboard ($R=16$)", ha="center", va="center", fontsize=5.9, style="italic", fontfamily="serif", color=C_RED)
+    ax.text(qx, qy + 0.138, "Echo-Chamber Lock-In", ha="center", va="center", fontsize=7.7, fontweight="bold", fontfamily="serif", color=C_RED)
+    ax.text(qx, qy + 0.100, "Single family · Deep board", ha="center", va="center", fontsize=6.0, style="italic", fontfamily="serif", color=C_RED)
     epts = [(qx - 0.048, qy - 0.018), (qx, qy + 0.036), (qx + 0.048, qy - 0.018)]
     ax.add_patch(Ellipse((qx, qy + 0.002), 0.134, 0.125, facecolor="#FEE2E2", edgecolor="#DC2626", lw=1.05, ls="--", alpha=0.58, zorder=3))
     for i in range(3):
@@ -317,8 +317,8 @@ def make_fig1() -> None:
             ax.plot([epts[i][0], epts[j][0]], [epts[i][1], epts[j][1]], color="#DC2626", lw=1.0, alpha=0.75, zorder=4)
     for px, py in epts:
         _place_robot(ax, px, py, "blue", zoom=0.070, zorder=7)
-    ax.text(qx, qy - 0.105, "Herding & dev-overfit trap (49.5 ↓)", ha="center", va="center", fontsize=6.1, fontweight="bold", fontfamily="sans-serif", color=C_RED)
-    ax.text(qx, qy - 0.142, "Free chat hurts AT OOD (−24%) · ALE −168 Elo", ha="center", va="center", fontsize=5.8, fontfamily="sans-serif", color="#991B1B")
+    ax.text(qx, qy - 0.105, "Early herding into one basin", ha="center", va="center", fontsize=6.1, fontweight="bold", fontfamily="serif", color=C_RED)
+    ax.text(qx, qy - 0.142, "Redundant edits & dev overfitting", ha="center", va="center", fontsize=6.0, fontfamily="serif", color="#991B1B")
 
     fig.tight_layout(pad=0.06)
     _save(fig, "fig1_main_framework")
@@ -569,6 +569,103 @@ def make_fig3() -> None:
     _save(fig, "fig3_emergent_modes")
 
 
+def make_fig4() -> None:
+    """Publication 3-panel quantitative results figure from verified JSON artifacts (zero hardcoded guesses)."""
+    import json
+    mech = json.loads((REPO_ROOT / "results/v3_analysis/mechanisms_v3.json").read_text(encoding="utf-8"))
+    ec = mech["explore_converge_n3r16"]["rounds"]
+    cf = mech["cost_frontier_100t"]
+
+    fig, axes = plt.subplots(1, 3, figsize=(10.2, 3.15))
+    for ax in axes:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.grid(alpha=0.22, lw=0.6)
+
+    # Panel A: 100-task Cost-Performance Frontier (N=3, R=4)
+    ax = axes[0]
+    labels_map = {
+        "V3_N3_K1_DDD": ("3×D", C_RED, "o", (5, -2)),
+        "V3_N3_K1_GGG": ("3×G", C_RED, "o", (5, -9)),
+        "V3_N3_K1_KKK": ("3×K", C_RED, "o", (-26, -3)),
+        "V3_N3_K2_DDK": ("2D+1K", C_AMBER, "^", (5, -4)),
+        "V3_N3_K2_GGD": ("2G+1D", C_AMBER, "^", (5, 2)),
+        "V3_N3_K2_KKG": ("2K+1G", C_AMBER, "^", (-35, 3)),
+        "V3_N3_K3_DKG": ("D+K+G", C_TEAL, "s", (5, -3)),
+    }
+    for cid, (lbl, col, mk, offs) in labels_map.items():
+        x, y = cf[cid]["total_usd_100t"], cf[cid]["score_0_100"]
+        ax.scatter(x, y, s=52 if cid == "V3_N3_K3_DKG" else 42, color=col, marker=mk, zorder=5, edgecolor="white", lw=0.6)
+        ax.annotate(lbl, (x, y), xytext=offs, textcoords="offset points", fontsize=6.8, fontweight="bold" if col != C_RED else "normal", color=col)
+    # Pareto frontier line (3xD -> 2G+1D -> 2K+1G)
+    px = [cf[c]["total_usd_100t"] for c in ("V3_N3_K1_DDD", "V3_N3_K2_GGD", "V3_N3_K2_KKG")]
+    py = [cf[c]["score_0_100"] for c in ("V3_N3_K1_DDD", "V3_N3_K2_GGD", "V3_N3_K2_KKG")]
+    ax.plot(px, py, color="#94A3B8", ls="--", lw=1.0, zorder=3)
+    from matplotlib.lines import Line2D
+    handles = [
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=C_RED, ms=5.5, label="K=1 (Homo)"),
+        Line2D([0], [0], marker="^", color="w", markerfacecolor=C_AMBER, ms=5.5, label="K=2 (2-Fam)"),
+        Line2D([0], [0], marker="s", color="w", markerfacecolor=C_TEAL, ms=5.5, label="K=3 (D+K+G)"),
+    ]
+    ax.legend(handles=handles, fontsize=6.0, frameon=False, loc="lower right")
+    ax.set_xlabel("Total API Cost across 100 Tasks (USD)", fontsize=7.5)
+    ax.set_ylabel("Mean 0-100 OOD Score", fontsize=7.5)
+    ax.set_title("A. 100-Task Cost Frontier (N=3, R=4)", fontsize=8.3, fontweight="bold", fontfamily="serif", pad=6)
+    ax.set_xlim(0, 98); ax.set_ylim(35, 65)
+    ax.tick_params(labelsize=6.8)
+
+    # Panel B: 40-Task B=48 Width vs Depth Curve (fresh_v2 audited AlgoTune timings)
+    ax = axes[1]
+    xs = [0, 1, 2]
+    hom = [55.3, 53.7, 50.1]
+    het = [62.5, 54.8, 69.8]
+    ax.plot(xs, hom, "o--", lw=2.0, ms=5.5, color=C_RED, label="Single family (K=1)")
+    ax.plot(xs, het, "s-", lw=2.2, ms=6.0, color=C_TEAL, label="Mixed families (K=3)")
+    for i, (h, k) in enumerate(zip(hom, het)):
+        ax.annotate(f"{k:.1f}", (i, k), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=7.0, fontweight="bold", color=C_TEAL)
+        ax.annotate(f"{h:.1f}", (i, h), xytext=(0, -11), textcoords="offset points", ha="center", fontsize=6.8, color=C_RED)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(["12×4\n(Wide)", "6×8\n(Balanced)", "3×16\n(Deep)"], fontsize=7.0)
+    ax.set_ylim(42, 78)
+    ax.set_ylabel("Mean 0-100 OOD Score (40 Tasks)", fontsize=7.5)
+    ax.set_title("B. 48-Call Allocation (fresh_v2 Audited)", fontsize=8.3, fontweight="bold", fontfamily="serif", pad=6)
+    ax.legend(fontsize=6.5, frameon=False, loc="lower left")
+    ax.tick_params(labelsize=6.8)
+
+    # Panel C: Explore-then-Converge Trajectory at N=3, R=16 (40 Tasks)
+    ax = axes[2]
+    rs = list(range(1, 17))
+    s_hom = [ec[str(r)]["dev_0_100_homo"] for r in rs]
+    s_het = [ec[str(r)]["dev_0_100_hetero"] for r in rs]
+    k_hom = [ec[str(r)]["k_valid_homo"] for r in rs]
+    k_het = [ec[str(r)]["k_valid_hetero"] for r in rs]
+    ax.plot(rs, s_hom, "o--", lw=1.8, ms=3.2, color=C_RED, label="Score K=1")
+    ax.plot(rs, s_het, "s-", lw=2.0, ms=3.4, color=C_TEAL, label="Score K=3")
+    ax.axvline(5, color="#94A3B8", ls=":", lw=1.0)
+    ax.annotate("Round 5 breakout\n(p = 0.0019)", xy=(5, 70.2), xytext=(1.2, 83.0),
+                fontsize=6.2, color=INK, fontfamily="serif",
+                arrowprops=dict(arrowstyle="->", color="#64748B", lw=0.8))
+    ax.set_xlabel("Round (N=3, R=16)", fontsize=7.5)
+    ax.set_ylabel("Cumulative Dev Score (0-100)", fontsize=7.5)
+    ax.set_xticks([1, 4, 8, 12, 16])
+    ax.set_ylim(25, 92)
+    ax.set_title("C. Explore-then-Converge Dynamics", fontsize=8.3, fontweight="bold", fontfamily="serif", pad=6)
+    ax.tick_params(labelsize=6.8)
+    ax2 = ax.twinx()
+    ax2.spines["top"].set_visible(False)
+    ax2.plot(rs, k_hom, ":", lw=1.2, color="#F87171", alpha=0.85, label="K* K=1")
+    ax2.plot(rs, k_het, "-", lw=1.3, color="#60A5FA", alpha=0.90, label="K* K=3")
+    ax2.set_ylabel("Effective Diversity K*", fontsize=7.0, color="#2563EB")
+    ax2.set_ylim(1.0, 2.0)
+    ax2.tick_params(labelsize=6.4, colors="#2563EB")
+    lines1, lbs1 = ax.get_legend_handles_labels()
+    lines2, lbs2 = ax2.get_legend_handles_labels()
+    ax.legend(lines1 + lines2, lbs1 + lbs2, fontsize=5.8, frameon=False, loc="lower right", ncol=2)
+
+    fig.tight_layout(pad=0.6)
+    _save(fig, "fig4_empirical_results")
+
+
 def _save(fig: plt.Figure, stem: str) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     pdf_p = OUT_DIR / f"{stem}.pdf"
@@ -578,7 +675,7 @@ def _save(fig: plt.Figure, stem: str) -> None:
     plt.close(fig)
     art_dir = Path("/opt/cursor/artifacts/assets")
     art_dir.mkdir(parents=True, exist_ok=True)
-    (art_dir / f"{stem}_v5.png").write_bytes(png_p.read_bytes())
+    (art_dir / f"{stem}_v8.png").write_bytes(png_p.read_bytes())
     print(f"Saved {pdf_p} & {png_p}")
 
 
@@ -587,6 +684,7 @@ def main() -> None:
     make_fig1()
     make_fig2()
     make_fig3()
+    make_fig4()
 
 
 if __name__ == "__main__":

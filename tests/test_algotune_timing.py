@@ -1,5 +1,6 @@
 """Offline timing protocol checks; no vendored tasks or existing caches."""
 
+import json
 import pickle
 import sys
 import tempfile
@@ -35,10 +36,13 @@ class AlgoTuneTimingTests(unittest.TestCase):
     def test_disjoint_warmup_and_verified_repeats(self):
         ref = _Toy()
         with tempfile.TemporaryDirectory() as td, patch.object(at, "load_algotune_task", return_value=(ref, "", "")):
-            cp = Path(td) / "toy.pkl"
+            cp = Path(td) / "toy.json"
             with patch.object(at.time, "perf_counter_ns", side_effect=range(0, 24_000_000, 2_000_000)):
                 at._write_dataset_cache(self.spec, cp, repeats=2)
             data = pickle.loads(at._split_path(cp, "dev").read_bytes())
+            manifest = json.loads(cp.read_bytes())
+            self.assertEqual(manifest["timing_protocol"], at._TIMING_PROTOCOL)
+            self.assertNotIn("problems", manifest)
 
         self.assertEqual(len(set(ref.calls)), 9)  # 3 splits × (1 warmup + 2 independent inputs).
         self.assertEqual(len(ref.calls), 9)

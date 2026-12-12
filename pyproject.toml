@@ -22,6 +22,7 @@ dependencies = [
 # Heavy numerical/optimization solvers needed ONLY when executing AlgoTune-55 locally
 algotune = [
     "cython",
+    "setuptools",
     "numba",
     "scikit-learn",
     "cvxpy",

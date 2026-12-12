@@ -23,6 +23,7 @@ import traceback
 import types
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,9 @@ def _time_callable(fn, arg) -> tuple[Any, float]:
 
 
 def verify_cython_toolchain() -> tuple[bool, str]:
+    missing = [name for name in ("Cython", "setuptools") if importlib.util.find_spec(name) is None]
+    if missing:
+        return False, f"Missing {', '.join(missing)}. Install the algotune extra before launching."
     inc = Path(sysconfig.get_path("include") or "")
     if not (inc / "Python.h").exists():
         return False, f"Missing Python.h under {inc}"
@@ -144,10 +148,8 @@ def _split_path(cp: Path, split: str) -> Path:
 
 
 def _write_dataset_cache(sp: TaskSpec, cp: Path, repeats: int) -> None:
-    task, desc, _ = load_algotune_task(sp.name)
+    task, _, _ = load_algotune_task(sp.name)
     splits = _split_specs(sp, repeats)
-    bundle = {"task_name": sp.name, "category": sp.category, "n_base": sp.n_base, "n_ood": sp.n_ood,
-              "description": desc, "timing_protocol": _TIMING_PROTOCOL}
     seen: set[bytes] = set()
 
     def fresh(n: int, seed: int) -> tuple[int, Any]:
@@ -161,7 +163,7 @@ def _write_dataset_cache(sp: TaskSpec, cp: Path, repeats: int) -> None:
             seed += 1_000_003
         raise RuntimeError(f"Cannot generate enough distinct problems for {sp.name}")
 
-    for split, (n, count, start) in splits.items():
+    def make_split(split, n, count, start):
         warmup = fresh(n, start + 100_000)
         task.solve(copy.deepcopy(warmup[1]))
         problems, ref_ms = [], []
@@ -172,25 +174,33 @@ def _write_dataset_cache(sp: TaskSpec, cp: Path, repeats: int) -> None:
                 raise RuntimeError(f"Reference failed on {sp.name} {split} seed={seed}")
             problems.append((seed, problem))
             ref_ms.append(ms)
-        bundle[split] = {"task_name": sp.name, "split": split, "n": n, "warmup": warmup,
-                         "problems": problems, "ref_ms": ref_ms}
+        return {"task_name": sp.name, "split": split, "n": n, "warmup": warmup,
+                "problems": problems, "ref_ms": ref_ms}
 
-    # Publish the bundle last. A reader must never mistake a full bundle for a split.
+    # Only one potentially large split in memory at a time. The manifest
+    # replaces the redundant full dataset copy and is published last.
     with tempfile.TemporaryDirectory(dir=cp.parent) as td:
-        files = {_split_path(cp, s): bundle[s] for s in splits}
-        files[cp] = bundle
-        for path, data in files.items():
-            tmp = Path(td) / path.name
-            with tmp.open("wb") as f:
-                pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
-            tmp.replace(path)
+        for name, spec in splits.items():
+            with (Path(td) / name).open("wb") as f:
+                pickle.dump(make_split(name, *spec), f, protocol=pickle.HIGHEST_PROTOCOL)
+        for name in splits:
+            (Path(td) / name).replace(_split_path(cp, name))
+        ready = Path(td) / "manifest"
+        ready.write_text(json.dumps({"task": sp.name, "timing_protocol": _TIMING_PROTOCOL, "splits": splits}))
+        ready.replace(cp)
+
+
+@lru_cache(maxsize=128)
+def _dataset_key(task_spec: TaskSpec) -> str:
+    src = ALGOTUNE_TASKS_DIR / task_spec.name / f"{task_spec.name}.py"
+    return hashlib.sha256(json.dumps(asdict(task_spec), sort_keys=True).encode() + src.read_bytes()).hexdigest()[:16]
 
 
 def build_or_load_dataset_cache(task_spec: TaskSpec, cache_dir: Path | None = None, core_id: int = 0, ref_repeats: int = 1) -> Path:
     cdir = (cache_dir or (RESULTS_DIR / "cache")).resolve()
     cdir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(json.dumps(asdict(task_spec), sort_keys=True).encode()).hexdigest()[:16]
-    cp = cdir / f"{task_spec.name}_{_TIMING_PROTOCOL}_{key}_r{ref_repeats}_c{core_id}.pkl"
+    key = _dataset_key(task_spec)
+    cp = cdir / f"{task_spec.name}_{_TIMING_PROTOCOL}_{key}_r{ref_repeats}_c{core_id}.json"
     paths = [cp, *(_split_path(cp, s) for s in _split_specs(task_spec, ref_repeats))]
     if all(p.is_file() for p in paths):
         return cp

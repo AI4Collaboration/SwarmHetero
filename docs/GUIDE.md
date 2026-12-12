@@ -1,22 +1,31 @@
-# SwarmHetero `v1.0` Technical Reference & Condition Decoder
+# SwarmHetero experiment guide
 
-A concise guide to the experimental design, condition IDs, metrics, environment architecture, and benchmarks in **SwarmHetero `v1.0`** (pure self-organizing heterogeneous swarming across equal-strength open-weight LLM families).
+## 1. One question, staged comparisons
 
----
+Can one model family with varied prompts or temperatures match a team of three different model families? Hold the task, board protocol, three agents and 16 rounds fixed. The experiment matches **48 call slots**, not dollars, successful requests, token counts or FLOPs. Each agent sees prior rounds only. No workflow, leader or handoff is prescribed.
 
-## 1. Core Experimental Principle
+Start with a subset to check the harness, then extend the same output root. The stages overlap; their costs are **not additive**.
 
-Unlike predefined-organization multi-agent systems (assigned roles, fixed hierarchies, or scripted debate phases), **SwarmHetero tests pure self-organizing swarming**:
+| Preset | Conditions per task | Calls on 20 tasks before retries | What it answers |
+|---|---:|---:|---|
+| `screen` | 10 | 9,600 | Direct comparison of the three approaches plus the neutral single-family controls |
+| `focus` (default preview) | 25 | 24,000 | Adds all matched fixed-prompt and fixed-temperature controls |
+| `communication` | 8 | 7,680 | Neutral teams with and without a shared board |
+| `three_axis` | 35 | 33,600 | Extends `focus` with six mixed-family prompt conditions and four independent controls |
 
-- Every agent receives the **exact same neutral system prompt** and enters an **anonymized shared blackboard room** (`Agent 0 .. Agent N-1`).
-- **Model identities are hidden** from all agents.
-- **Zero roles, zero workflow scripts, zero action-taxonomy nudges.** Agents freely choose whether to explore a fresh approach, fork or hybridize a peer's verified solution, debug a failure, or post coordination notes.
-- **Uniform high reasoning effort:** All 3 equal-strength open-weight families run at identical `reasoning={"effort": "high"}`, `temperature=0.4`, and native maximum completion tokens (`131,072` DeepSeek / `65,536` Kimi / `128,000` GLM).
-- **Zero random seeds:** All statistical power comes from paired cross-domain breadth across **100 strictly open-ended, non-saturated 2025 tasks** spanning 4 orthogonal benchmarks.
+**Main outcome.** Compare the mixed-family neutral team to (a) single-family teams using varied prompts and (b) single-family teams using varied temperatures, averaging equally over the three possible single families. `direct_comparisons` uses the same tasks for both comparisons. A nonsignificant difference does not establish equivalence. Specify a meaningful tolerance for each benchmark before making a non-inferiority claim.
 
----
+**How to attribute a gain.** Compare each varied condition against its own balanced baseline on the same tasks:
 
-## 2. Frontier Open-Weight Families (Equal-Strength V3 Roster)
+- Family: one agent each from DeepSeek, Kimi and GLM vs. the average of three single-family teams, neutral prompt, temperature 0.4.
+- Prompt: `explore`, `optimize`, `audit` together vs. each prefix repeated three times, crossed with every single family. These are preferences, not a scripted sequence.
+- Temperature: `(0.1, 0.4, 0.9)` together vs. each fixed temperature for every single family. The neutral block supplies the 0.4 control once.
+
+The optional family × prompt analysis crosses both factors (9 + 3 + 3 + 3 conditions). Three cyclic assignments cover all family–prompt pairs in the fully mixed cell. Agent positions rotate by task. The optional communication analysis compares the family gain with and without peer visibility. Scale and depth are historical robustness checks, not separate primary questions.
+
+Report each benchmark separately: log OOD speedup for AlgoTune (use the reference at 1× for invalid or slower outputs, report invalid counts) and private Elo for ALE-Bench. Differences in log speedup correspond to log ratios. Comparisons use complete matched task blocks, list included tasks, and mark missing contrasts `TBD`. Do not choose primary tasks based on screening scores.
+
+## 2. Model and execution settings
 
 | Short Code | Model Family | OpenRouter Model ID | Reasoning Effort | Max Tokens |
 |:---:|---|---|---|---:|
@@ -24,11 +33,35 @@ Unlike predefined-organization multi-agent systems (assigned roles, fixed hierar
 | `K` | Kimi | `moonshotai/kimi-k3.1-pro` | `high` | 65,536 |
 | `G` | GLM | `z-ai/glm-5.3-flash` | `high` | 128,000 |
 
-*(Legacy V2 4-family archive in `results/*_{swarm,n16}/` also includes `N` = `nvidia/nemotron-3-ultra-550b-a55b`.)*
+These are requested API settings. Open weights make local replication possible, but an API identifier does not prove that checkpoints, hidden instructions or effective reasoning budgets are identical. A rejected reasoning setting stops the launch instead of silently changing the treatment. The legacy four-family archive also includes Nemotron.
+
+### Preview, run and resume
+
+Use Linux, Python 3.10+, `uv`, a C++ compiler and Python development headers. Live AlgoTune needs `INSTALL_ALGOTUNE=1 bash scripts/setup_env.sh`. ALE-Bench also needs Cargo and Rust. Setup runs offline checks after installing packages; `tests/test_suite.py` is a separate integration suite that may download benchmark data.
+
+```bash
+# Previews: no key, dataset provisioning or model calls.
+.venv/bin/python scripts/run.py --preset screen --tasks graph_coloring_assign ahc002 --dry-run
+.venv/bin/python scripts/run.py --preset focus --dry-run
+.venv/bin/python scripts/run.py --preset wave2 --dry-run
+
+# Read completed comparisons, or count board characters on archived trajectories.
+.venv/bin/python -m swarm_diversity.analysis three_axis --results-dir runs/r0
+.venv/bin/python scripts/measure_board.py
+```
+
+To **opt in to paid inference**, supply `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE` via your environment. OpenRouter is the default (`OPENROUTER_API_KEY` is also supported there). For another endpoint, set `OPENAI_BASE_URL` and map each family with `SWARM_MODEL_DEEPSEEK`, `SWARM_MODEL_KIMI` and `SWARM_MODEL_GLM`. Only run generated code on a disposable worker with external isolation, restricted networking and no accessible secrets. The child environment allowlist and process timeouts do **not** provide a sandbox.
+
+Add `--execute` and a cap to the **same** preview selection when ready. `--max-calls` is a hard per-launch cap on completion POST attempts including retries. `--max-usd` reserves estimated prompt and maximum response costs before each POST using the prices in `config.py` (default $2,000 if only a call cap is supplied). Missing usage or ambiguous failures can consume the reservation. It is not a billing guarantee; set provider-side limits too. `--concurrency` applies across the launch. Use `--max-output-tokens` to cap replies including reasoning; changing the cap changes the experiment.
+
+- `compact` shares the board prefix across peers, keeps the most recent `2N` activity entries with up to 320 characters per note and deduplicates repeated updates. The top solution remains subject to the original 24,000-character per-code-block limit. Secondary listings share an 18,000-character code budget with the leader, which takes priority. Use `--context full` in a separate directory for the original view. For a local token proxy, install `tiktoken` separately and add `--encoding o200k_base` to `measure_board.py`.
+- New outputs live under `runs/r0/`. Completed responses and scored rounds are checkpointed locally, excluding private reasoning text. Resume with the same options and directory. `--repeat-id 1` selects `runs/r1/` for a new independent repetition. `--results-dir PATH` overrides the root; do not reuse a directory across different protocols. Use `--merge` to consolidate pending local records without inference. Caps reset each launch.
+- Historical presets `core`, `scaling`, `iso`, `wave2` and `all` skip published V3 coverage on the default first repetition, including canonical and per-core archives. `--repair` also schedules records with authentication errors or ≥25% transport failures. A custom results root or new repeat starts independently. `all` is the **historical matrix only**. `results/` is never a destination for new experiment records.
+- The new AlgoTune timer warms up on a separate instance, times one solve per distinct input, then verifies that exact output. Historical speedups measured repeated inputs and may include cache hits. Do not pool the protocols.
 
 ---
 
-## 3. Condition ID Decoder (Exact `1/3 D + 1/3 K + 1/3 G` Marginal Balance)
+## 3. Historical V3 condition IDs
 
 ### 3.1 Progressive Heterogeneity at `N = 3 × 4` Rounds (`12` Calls / Run, `100` Tasks)
 
@@ -44,7 +77,7 @@ Unlike predefined-organization multi-agent systems (assigned roles, fixed hierar
 - `--suite v3_n12` (`48` calls): `V3_N12_K1_{D12,K12,G12}` vs. `V3_N12_K3_DKG4`
 - `--suite v3_n18` (`72` calls): `V3_N18_K1_{D18,K18,G18}` vs. `V3_N18_K3_DKG6`
 
-### 3.3 Iso-Budget `B = N × R = 48` Factor Spectrum & Causal `2×2` Control (`40` Scaling Tasks)
+### 3.3 Matched call budgets (`N × R = 48`, up to 40 tasks)
 
 | Suite Flag | Topology (`N × R = 48`) | Mode | Condition IDs |
 |---|---|---|---|
@@ -62,7 +95,7 @@ Unlike predefined-organization multi-agent systems (assigned roles, fixed hierar
 
 1. **0–100 Within-Task Normalized Sealed/OOD Score:** Scales each task linearly from worst=0 to best=100 across the compared conditions so all 4 orthogonal domains combine cleanly alongside native speedups, Elo ratings, paired two-sided Wilcoxon `p`-values, and 5,000-resample bootstrap 95% CIs.
 2. **Realized Effective Channels (`K*_valid`):** Label-free von Neumann entropy effective rank \(K^* = 2^{H(\rho)}\) (Yang et al., 2026, [arXiv:2602.03794](https://arxiv.org/abs/2602.03794)) over TF-IDF cosine similarity matrices of single-pass AST + Cython/C++20 features across valid submissions, tracked round-by-round (`R1 → R_max`).
-3. **Objective AST Forking & Cross-Family Lineage:** Measures the fraction of `R2+` valid submissions whose nearest prior-round AST neighbor (`cosine >= 0.65`) belongs to a peer or a *different* model family (despite hidden labels), plus champion cross-family AST lineage.
+3. **Code similarity:** A nearest prior-round match (`cosine >= 0.65`) is a proxy for possible reuse, not proof of copying. The same metric can be nonzero without communication. `rho_persist` is the ratio of last-round to first-round valid diversity, undefined when the first round has no valid solutions.
 
 ---
 
@@ -72,19 +105,7 @@ Unlike predefined-organization multi-agent systems (assigned roles, fixed hierar
 |---|---|---:|---|
 | **ADRS Systems** | UC Berkeley SkyLab (2025), [arXiv:2512.14806](https://arxiv.org/abs/2512.14806) | **4** | Real AWS Spot traces (`cant_be_late`), multi-cloud broadcast (`cloudcast`), KV-cache SQL reordering (`llm_sql`), DB transaction scheduling (`txn_scheduling`); dev → sealed unseen workloads/traces. |
 | **AlphaEvolve Maths** | Google DeepMind (2025), [arXiv:2506.13131](https://arxiv.org/abs/2506.13131) | **16** | Exact Python/SciPy mathematical construction verifiers (circle/hexagon packings, Heilbronn, autocorrelations, Erdos overlap, kissing 9D, cap sets, girth-5); dev `n` → sealed larger OOD `n` + fresh seed. |
-| **AlgoTune** | NeurIPS 2025 D&B, [arXiv:2507.15887](https://arxiv.org/abs/2507.15887) | **55** | Single-CPU-core pinned Python/NumPy/SciPy/Numba/`-O3` C++17 Cython speedup vs. reference `solve` with exact `is_solution` checks; dev → sealed test → 2× larger OOD inputs. |
+| **AlgoTune** | NeurIPS 2025 D&B, [arXiv:2507.15887](https://arxiv.org/abs/2507.15887) | **55** | Single-CPU-core pinned Python/NumPy/SciPy/Numba/`-O3` C++17 Cython speedup vs. reference `solve` with `is_solution` checks; dev → sealed test → larger OOD inputs. |
 | **ALE-Bench** | NeurIPS 2025 D&B, [arXiv:2506.09050](https://arxiv.org/abs/2506.09050) | **25** | C++20 (`g++ -O2`) on official AtCoder Heuristic Contest tasks with native Rust judges; 5 public seeds → 100–300 sealed `private_lite` seeds scored by official AtCoder Human Elo Performance. |
 
-*(Legacy V1 predefined-org & SRBench archive: [`v1-traces`](https://github.com/AI4Collaboration/SwarmHetero/tree/v1-traces) branch.)*
-
----
-
-## 6. Three-Axis Heterogeneity Decomposition & Planned Controls (`TBD`)
-
-Decomposing agent $i$'s round-$r$ policy as $\pi_i(y \mid x, h_r) = p_{\theta_i}(y \mid s_i, x, h_r; \phi_i)$ separates **weight** ($\theta_i$), **prompt prefix** ($s_i$), and **decoding** ($\phi_i$) heterogeneity:
-
-- **Why Pinned Open-Weight Models:** Closed commercial reasoning APIs frequently lock/override decoding parameters ($\phi$), inject hidden vendor system prompts ($s$), and apply opaque adaptive thinking budgets—confounding $\theta$ with unobservable $s/\phi$ shifts. Pinned open-weight models (`D`, `K`, `G`) enable strict *ceteris paribus* control on the primary weight axis ($L2$, equal-strength cross-family) AND exact decoding-heterogeneity ablations on identical checkpoints.
-- **Targeted `N=3 × R=16` Three-Axis Suites (ready in `config.py` / `scripts/run.py`, quantitative runs `TBD`):**
-  - `--suite v3_n3r16_decode`: Decoding heterogeneity ($T_i \in \{0.1, 0.4, 0.9\}$) on homogeneous $K_w=1$ rosters vs. marginally balanced fixed-$T$ controls ($T=0.1, 0.9$, complementing existing $T=0.4$ in `v3_n3_r16`).
-  - `--suite v3_n3r16_prompt_p1`: Marginally balanced $2 \times 2$ weight $\times$ non-spoiler epistemic-posture P1 prompts ($K_w \in \{1, 3\} \times K_p \in \{1, 3\}$ over `explore` / `optimize` / `audit`; excludes role/workflow P2 scripts and task-hint P3 prompts).
-- **Remaining Wave 2 `B=48` Boundary Completion (`TBD`):** Finish `v3_n48_r1`, `v3_n24_r2`, `v3_s1_r48`, and the 6 remaining AlphaEvolve `v3_i12_r4` tasks across all 40 scaling tasks.
+Historical analyses can be regenerated with `python -m swarm_diversity.analysis all`. Generated reports go to `runs/reports/`, leaving the published files intact.

@@ -14,12 +14,14 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -45,6 +47,53 @@ _CORE_Q: "queue.Queue[int]" = queue.Queue()
 for _c in _CORES:
     _CORE_Q.put(_c)
 _CASE_POOL = ThreadPoolExecutor(max_workers=len(_CORES))
+_CPP = ["g++", "-O2", "-std=gnu++20", "-march=native", "-pipe"]
+_PCH_LOCK = threading.Lock()
+_PCH: tempfile.TemporaryDirectory | None = None
+_TASKSET, _PRLIMIT = shutil.which("taskset"), shutil.which("prlimit")
+
+
+def prepare_cpp_header() -> bool:
+    """Build once per launch, off the request path. No candidate text goes into the header."""
+    global _PCH
+    with _PCH_LOCK:
+        if _PCH is not None:
+            return True
+        tmp = None
+        try:
+            tmp = tempfile.TemporaryDirectory(prefix="swarm_pch_")
+            root = Path(tmp.name)
+            source = root / "common.hpp"
+            source.write_text("#include <bits/stdc++.h>\n")
+            (root / "include/bits").mkdir(parents=True)
+            output = root / "include/bits/stdc++.h.gch"
+            subprocess.run([*_CPP, "-x", "c++-header", "-o", str(output), str(source)],
+                           timeout=45, check=True, capture_output=True, env=candidate_env())
+        except (OSError, subprocess.SubprocessError):
+            # PCH support is optional. A failed build must not reject valid submissions.
+            if tmp is not None:
+                tmp.cleanup()
+            return False
+        _PCH = tmp
+        return True
+
+
+def _case_command(cmd: list[str], core: int, memory: int) -> list[str]:
+    """Set limits after exec: never run Python preexec_fn in the threaded judge."""
+    stack = min(memory // 4, 256 * 1024 * 1024)
+    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+    if hard != resource.RLIM_INFINITY:
+        stack = min(stack, hard)
+    if _TASKSET and _PRLIMIT:
+        return [_TASKSET, "-c", str(core), _PRLIMIT, f"--stack={stack}:", f"--as={memory}:{memory}", "--", *cmd]
+    setup = (
+        "import os,resource,sys;"
+        f"resource.setrlimit(resource.RLIMIT_STACK,({stack},{hard}));"
+        f"resource.setrlimit(resource.RLIMIT_AS,({memory},{memory}));"
+        f"os.sched_setaffinity(0,{{{core}}}) if hasattr(os,'sched_setaffinity') else None;"
+        "os.execv(sys.argv[1],sys.argv[1:])"
+    )
+    return [sys.executable, "-I", "-S", "-c", setup, *cmd]
 
 _ALE_SYSTEM = """You are an autonomous AtCoder Heuristic Contest (AHC) algorithm engineer solving an NP-hard optimization problem in C++20.
 Hard requirements:
@@ -112,9 +161,9 @@ class RelativeResultsTable:
                     best = np.maximum(arr.max(axis=1), 0)
                     max_val = int(best.max())
                 else:
-                    big = 1 << 62
-                    braw = np.where(arr > 0, arr, big).min(axis=1)
-                    best = np.where(braw < big, braw, 0)
+                    positive = arr > 0
+                    braw = np.where(positive, arr, np.iinfo(np.int64).max).min(axis=1)
+                    best = np.where(positive.any(axis=1), braw, 0)
                     max_val = int(best.max())
                 if max_val * rmax < (1 << 62):
                     pos = (arr > 0) & (best[:, None] > 0)
@@ -134,10 +183,15 @@ class RelativeResultsTable:
 
     def recalculate_relative_score(self, new_scores: list[int]) -> tuple[int, list[int], list[int]]:
         rtype, rmax = self.relative_score_type, int(self.relative_max_score)
-        arr = self._ensure_precomputed()
+        try:
+            arr = self._ensure_precomputed()
+            ns = np.asarray(new_scores, dtype=np.int64)
+        except OverflowError:
+            return self._scalar_scores(new_scores)
         if arr.size == 0:
             return 0, [], [0]
-        ns = np.asarray([-1 if s < 0 else int(s) for s in new_scores], dtype=np.int64)
+        if ns.size != len(arr) or rmax * len(arr) >= (1 << 62):
+            return self._scalar_scores(new_scores)
         if rtype in ("max", "min") and self._orig_ok:
             orig_best = self._orig_best
             assert orig_best is not None and self._orig_rl is not None and self._orig_totals is not None
@@ -180,7 +234,6 @@ class RelativeResultsTable:
             cs = np.concatenate((arr, ns[:, None]), axis=1)
             n_cases, n_sub = cs.shape
             rl = np.zeros_like(cs)
-            inv_n = 1.0 / n_sub
             for idx in range(n_cases):
                 row = cs[idx]
                 valid_mask = row >= 0
@@ -192,14 +245,19 @@ class RelativeResultsTable:
                 right = np.searchsorted(s_asc, v, side="right")
                 nl = (len(s_asc) - right) if rtype == "rank_max" else left
                 cnt = right - left
-                rl[idx, valid_mask] = np.rint(rmax * (1.0 - (nl + (cnt - 1) * 0.5) * inv_n)).astype(np.int64)
+                # Preserve the original order of operations at half-integer ties.
+                rl[idx, valid_mask] = np.rint(rmax * (1.0 - (nl + (cnt - 1) * 0.5) / n_sub)).astype(np.int64)
             new_rel = rl[:, -1].tolist()
             totals = rl[:, :-1].sum(axis=0)
             ov = int(rl[:, -1].sum())
             all_s = np.sort(np.append(totals, ov))[::-1].tolist()
             return ov, new_rel, all_s
 
-        # Arbitrary-precision fallback for >62-bit products.
+        return self._scalar_scores(new_scores)
+
+    def _scalar_scores(self, new_scores: list[int]) -> tuple[int, list[int], list[int]]:
+        """Arbitrary-precision reference for large products, totals or inputs."""
+        rtype, rmax = self.relative_score_type, int(self.relative_max_score)
         n_u = len(self.absolute_scores[0])
         totals_py, new_rel_py = [0] * n_u, []
         for ns_v, ex in zip(new_scores, self.absolute_scores):
@@ -386,19 +444,10 @@ def _run_case_pinned(prob: ALEProblem, sol_bin: Path, idx: int, in_f: Path) -> C
     cid = _CORE_Q.get()
     try:
         tl, mem = prob.time_limit, max(prob.memory_limit, 1024 * 1024 * 1024)
-        def _pre() -> None:
-            try:
-                sl = min(mem // 4, 256 * 1024 * 1024)
-                _, hd = resource.getrlimit(resource.RLIMIT_STACK)
-                resource.setrlimit(resource.RLIMIT_STACK, (sl if (hd == resource.RLIM_INFINITY or sl <= hd) else hd, hd))
-                resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
-                os.sched_setaffinity(0, {cid})
-            except Exception:
-                pass
         def _exec(cmd: list[str], fin, fout, to: float) -> tuple[bool, int, bytes, float]:
             t0 = time.perf_counter()
-            p = subprocess.Popen(cmd, stdin=fin, stdout=fout, stderr=subprocess.PIPE,
-                                 start_new_session=True, preexec_fn=_pre, env=candidate_env())
+            p = subprocess.Popen(_case_command(cmd, cid, mem), stdin=fin, stdout=fout, stderr=subprocess.PIPE,
+                                 start_new_session=True, env=candidate_env())
             try:
                 _, eb = p.communicate(timeout=to)
                 return False, int(p.returncode or 0), eb or b"", time.perf_counter() - t0
@@ -456,16 +505,31 @@ class ALEEvaluator:
             return cb, ""
         if eb.is_file():
             return None, eb.read_text(encoding="utf-8")
+        with (BIN_CACHE_DIR / f"compile_{h[:2]}.lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if cb.is_file() and cb.stat().st_size > 1024:
+                return cb, ""
+            if eb.is_file():
+                return None, eb.read_text(encoding="utf-8")
+            return self._compile(code, h, cb, eb)
+
+    def _compile(self, code: str, h: str, cb: Path, eb: Path) -> tuple[Path | None, str]:
+        # No forced include. Keep sources with macro/pragma preambles on the ordinary path.
+        include = []
+        if _PCH is not None and code.lstrip().startswith("#include <bits/stdc++.h>"):
+            include = ["-I", str(Path(_PCH.name) / "include")]
         with tempfile.TemporaryDirectory(prefix=f"ale_{h[:8]}_", dir=fast_temp_dir("swarm_ale_cc")) as td:
             src = Path(td) / "sol.cpp"; src.write_text(code, encoding="utf-8")
             tmp = BIN_CACHE_DIR / f"sol_{h}.{Path(td).name}.tmp"
             try:
-                r = subprocess.run(["g++", "-O2", "-std=gnu++20", "-march=native", "-pipe", "-o", str(tmp), str(src)], capture_output=True, text=True, timeout=30.0, env=candidate_env())
+                r = subprocess.run([*_CPP, *include, "-o", str(tmp), str(src)], capture_output=True, text=True, timeout=30.0, env=candidate_env())
             except subprocess.TimeoutExpired:
                 tmp.unlink(missing_ok=True); return None, "Compile timeout (>30s)"
             if r.returncode != 0:
                 tmp.unlink(missing_ok=True)
                 msg = (r.stderr or r.stdout)[-400:].strip()
+                if r.returncode < 0 or "Killed" in msg or "No space left" in msg:
+                    return None, msg
                 try:
                     tmp_e = BIN_CACHE_DIR / f"sol_{h}.{Path(td).name}.err"
                     tmp_e.write_text(msg, encoding="utf-8")
@@ -475,6 +539,34 @@ class ALEEvaluator:
                 return None, msg
             os.replace(tmp, cb)
             return cb, ""
+
+    def _cases(self, binary: Path, files: list[Path], strict: bool) -> list[CaseEval]:
+        """Refill a bounded window on each completion, reporting in seed order."""
+        limit = len(files)
+        active = {}
+        results = {}
+        next_id = 0
+        try:
+            while active or next_id < limit:
+                while len(active) < self.n_cores and next_id < limit:
+                    job = _CASE_POOL.submit(_run_case_pinned, self.prob, binary, next_id, files[next_id])
+                    active[job] = next_id
+                    next_id += 1
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for job in done:
+                    idx = active.pop(job)
+                    result = results[idx] = job.result()
+                    if strict and not result.ac:
+                        # Keep the same reported prefix as the old batch barrier,
+                        # even when a later case finishes first.
+                        limit = min(limit, (idx // self.n_cores + 1) * self.n_cores)
+                for job, idx in list(active.items()):
+                    if idx >= limit and job.cancel():
+                        del active[job]
+        finally:
+            for job in active:
+                job.cancel()
+        return [results[i] for i in range(limit)]
 
     def _eval_split(self, code: str, private: bool) -> ALEEvalResult:
         tag = f"{self.prob.problem_id}\n{code}" if private else f"v2:{self.prob.problem_id}::{code}"
@@ -491,19 +583,8 @@ class ALEEvaluator:
         if sb is None:
             lr = self.prob.standings.n_humans
             return ALEEvalResult(False, False, 0, len(files), 0, 0.0, 0.0, 0.0, cerr, private_rank=lr if private else None, private_performance=self.prob.rank_perf.get_performance(lr) if private else None)
-        # Keep a bounded window: one private evaluation must not queue hundreds
-        # of cases ahead of the public checks needed for the next LLM round.
-        # On strict private contests (allow_non_ac_private=False), any non-AC
-        # already forces overall_score=0 and last rank, so stop remaining batches.
-        cases = []
         strict_priv = private and not self.prob.allow_non_ac_private
-        for start in range(0, len(files), self.n_cores):
-            batch = [_CASE_POOL.submit(_run_case_pinned, self.prob, sb, i, files[i])
-                     for i in range(start, min(start + self.n_cores, len(files)))]
-            batch_res = [f.result() for f in batch]
-            cases.extend(batch_res)
-            if strict_priv and any(not c.ac for c in batch_res):
-                break
+        cases = self._cases(sb, files, strict_priv)
         acs = [c for c in cases if c.ac]
         sc_list = [c.score for c in acs]
         if private:

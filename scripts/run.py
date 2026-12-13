@@ -20,6 +20,7 @@ from swarm_diversity.benchmarks import (
     ADRSAdapter, ALEBenchAdapter, AlgoTuneAdapter, AlphaEvolveAdapter,
     ensure_adrs_cache, load_ale_problem, verify_cython_toolchain,
 )
+from swarm_diversity.benchmarks.alebench import prepare_cpp_header
 from swarm_diversity.benchmarks.algotune import build_or_load_dataset_cache
 from swarm_diversity.client import BudgetExceededError, FatalAuthError, OpenRouterClient, RequestRejectedError
 from swarm_diversity.config import CONDITIONS_BY_ID, REPO_ROOT, RESULTS_DIR, SUITE_ID_MAP, TASKS_BY_NAME
@@ -189,9 +190,14 @@ async def execute(plans: list[Plan], args, protocol):
         max_concurrency=args.concurrency, max_usd=args.max_usd if args.max_usd is not None else 2000.0,
         max_calls=args.max_calls, max_output_tokens=args.max_output_tokens, keep_reasoning=False,
     )
+    header = None
     try:
         if not args.skip_preflight and any(p.calls for p in plans):
             await client.preflight_check()
+        # Overlap the one-off compiler setup with preparation and generation.
+        if (sum(p.calls for p in plans if p.study.benchmark == "alebench") >= 12
+                and os.environ.get("SWARM_DISABLE_PCH") != "1"):
+            header = asyncio.create_task(asyncio.to_thread(prepare_cpp_header))
         evaluators = Evaluators(args)
         await run_all_plans(plans, client, evaluators, args, protocol)
         for p in plans:
@@ -200,6 +206,8 @@ async def execute(plans: list[Plan], args, protocol):
     finally:
         print(f"Launch totals: {client.stats()}", flush=True)
         await client.aclose()
+        if header is not None:
+            await header
 
 
 def dispatch(args):

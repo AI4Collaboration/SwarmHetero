@@ -31,6 +31,17 @@ class ArchiveTests(unittest.TestCase):
     def record(self, task):
         return dict(condition_id=self.cid, task_name=task, protocol="same", steps=self.steps)
 
+    def test_fast_and_compact_archives_are_interoperable(self):
+        path = self.root / "runs.jsonl.gz"
+        expected = [self.record("a"), self.record("b")]
+        for setting in ("0", "1"):
+            with patch.dict(os.environ, SWARM_COMPACT_GZIP=setting):
+                archive.write_deterministic_gz(path, expected)
+                self.assertFalse(archive.write_deterministic_gz(path, expected))
+                self.assertEqual(list(archive.iter_jsonl_records(path)), expected)
+                with gzip.open(path) as f:
+                    self.assertEqual(list(map(json.loads, f)), expected)
+
     def test_preview_and_analysis_share_index_and_recover_from_corruption(self):
         source = self.root / "runs.jsonl"
         source.write_text(json.dumps(self.record("a")))

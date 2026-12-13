@@ -68,6 +68,25 @@ Add `--execute` and a cap to the **same** preview selection when ready. `--max-c
 - Historical presets `core`, `scaling`, `iso`, `wave2` and `all` skip published V3 coverage on the default first repetition, including canonical and per-core archives. `--repair` also schedules records with authentication errors or ≥25% transport failures. A custom results root or new repeat starts independently. `all` is the **historical matrix only**. `results/` is never a destination for new experiment records.
 - The new AlgoTune timer warms up on a separate instance, times one solve per distinct input, then verifies that exact output. Historical speedups measured repeated inputs and may include cache hits. Do not pool the protocols.
 
+### Offline performance checks
+
+After updating, run `uv pip install --python .venv/bin/python -e .` to install `isal` and `msgspec`.
+
+```bash
+# No model requests, downloads, or execution of archived solutions.
+.venv/bin/python scripts/bench_runtime.py --metrics --cpp 8
+.venv/bin/python scripts/replay_schedule.py
+```
+
+`bench_runtime.py` uses a temporary index and a copy of one archive. It reports cold planning, a subsequent summary scan, merge and readback, and mock SSE decoding separately. `--metrics` recomputes all 32 archived ALE 3×16 runs; `--cpp 8` compiles and checks eight distinct small programs with a fresh binary cache. Compare against an existing checkout with `--source-root PATH`. Compare the summary and metric hashes before interpreting the timings. Include one-time header setup when measuring short batches.
+
+`replay_schedule.py` reorders the same 4,608 recorded AlphaEvolve and ALE slots under fixed per-model limits (36 DeepSeek, 48 Kimi, 12 GLM). This estimates generation time only, including recorded errors as-is. It does not predict changes in provider latency, retries, cache hits, billing, or local evaluation time. `cache_hit_pct` in live launch statistics uses only prompt tokens covered by provider cache counters (`cache_observed_tokens`); absent telemetry gives `null`, not a measured zero.
+
+- Launches reuse task preparation and share identical in-flight local checks within a task and split. Each agent still buys its own reply. AlgoTune timings and ADRS SQL runtime scores are not reused from disk between launches.
+- ALE can prepare a process-local GCC header during generation. Only programs starting with `#include <bits/stdc++.h>` use it. Set `SWARM_DISABLE_PCH=1` to disable preparation.
+- Fast gzip favors write speed. Set `SWARM_COMPACT_GZIP=1` for the previous level-6 writer when disk usage matters. Both produce deterministic, standard gzip files. Merging spools the uncompressed records to the temporary directory; set `TMPDIR` to a volume with sufficient space.
+- Planning and analysis share one automatically rebuilt summary index outside the archives. Set `SWARM_ANALYSIS_CACHE` (or `SWARM_PLAN_CACHE` if unset) to choose its directory. `SWARM_DISABLE_DISK_CACHE=1` bypasses that disk index and the Python result cache, not prepared datasets, binaries or in-memory reuse.
+
 ---
 
 ## 3. Historical V3 condition IDs

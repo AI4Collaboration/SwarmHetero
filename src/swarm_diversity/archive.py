@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import filecmp
+import gzip
 import hashlib
 import io
 import json
@@ -55,11 +56,13 @@ def encode_record(record: dict) -> bytes:
 
 def write_archive(out_gz: Path, lines: Iterable[bytes]) -> bool:
     """Publish only after the full gzip stream has been closed successfully."""
+    compact = os.environ.get("SWARM_COMPACT_GZIP") == "1"
+    writer, level = (gzip.GzipFile, 6) if compact else (igzip.IGzipFile, 3)
     out_gz.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=out_gz.parent, delete=False) as raw:
         tmp = Path(raw.name)
         try:
-            with igzip.IGzipFile(filename="", mode="wb", compresslevel=3, fileobj=raw, mtime=0) as gz:
+            with writer(filename="", mode="wb", compresslevel=level, fileobj=raw, mtime=0) as gz:
                 for line in lines:
                     gz.write(line)
             raw.flush()

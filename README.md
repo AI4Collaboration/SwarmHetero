@@ -1,26 +1,52 @@
 # SwarmHetero
 
-**How much does heterogeneity matter in self-organizing LLM swarms, and how much of that gain comes from model weights versus prompts or decoding?**
+**How much does mixing model families improve a self-organizing LLM swarm, and how much of that gain can one family recover by varying prompts or sampling temperatures?**
 
-## Settings
+## Setting
 
-SwarmHetero compares self-organizing teams of DeepSeek, Kimi and GLM agents on tasks with automatic evaluators. Agents interact through an anonymized shared board of code, dev scores, notes and failure tags from earlier rounds. Model identities are hidden and no roles or workflows are assigned.
+**3 agents × 16 rounds = 48 model calls per team per task.** The default follow-up compares teams on 24 tasks: 16 mathematical constructions from AlphaEvolve and 8 programming contests from ALE-Bench.
 
-- **Weight heterogeneity (completed V3 study, 1,695 runs across 100 tasks):** Measures cross-family heterogeneity ($K_w = 1 \to 2 \to 3$), swarm scaling ($N = 3 \to 18$), and 48-call width-vs-depth trade-offs across ADRS (4), AlphaEvolve (16), AlgoTune (55) and ALE-Bench (25).
-- **Prompt and decoding comparison (staged study, 3 agents × 16 rounds):** Defaults to **AlphaEvolve-16 + ALE-Bench-8 (24 tasks)** where cross-family diversity has strong verified effects (`p = 0.0245` and `p = 0.0156`), zero repeated-input caching artifacts, and fast deterministic verification. Starts with a 10-condition `screen` (240 runs), gating fixed-prompt (`controls_prompt`), fixed-temperature (`controls_decode`), and 3-condition `combined` runs on observed gains.
+**Main comparison.** The mixed team ($K_w=3$) uses one agent each from DeepSeek-V4.1-Flash, Kimi-K3.1-Pro and GLM-5.3-Flash. On each task, we compare its score with the mean of three single-family teams ($K_w=1$): all DeepSeek, all Kimi and all GLM. All four teams use neutral instructions, temperature 0.4 and requested reasoning effort `high`.
 
-Preview locally without a key or model calls (Python 3.10+, Linux):
+**How a run works.** Each round, agents submit code, leave notes, or both. The next round’s shared board shows code, scores, errors and notes under agent numbers, without model names. The evaluator selects the best submission across rounds using development scores, then tests it on held-out cases. We report AlphaEvolve’s construction score and ALE-Bench’s private Elo separately.
+
+## Justification
+
+- **Why three agents?** This is the smallest team with one member from each family. Averaging the three single-family baselines gives each family equal weight on both sides without assuming the models are equally strong.
+- **Why a shared board?** Agents can adopt, challenge or ignore a peer’s idea. Without assigned roles or a prescribed workflow, we can observe how agents choose to coordinate.
+- **Why 16 rounds?** At 48 calls, 3 × 16 allows 15 rounds of revision. In the [40-task comparison](results/v3_analysis/v3_iso_meta.json), the gap between mixed and single-family teams was largest at 3 × 16, ahead of 6 × 8 and 12 × 4. The budget matches calls, not tokens, cost or elapsed time.
+- **Why these 24 tasks?** The mixed team previously won on [11 of 16 AlphaEvolve tasks and 7 of 8 ALE-Bench tasks](docs/GUIDE.md). Neither benchmark uses repeated-input speedup as its objective. This follow-up tests whether one family can recover a gain where we already observed it.
+
+## What the default screen tests
+
+**The prompt and temperature comparisons are planned, not reported results.** The `screen` preset runs 10 conditions per task, for 240 runs and 11,520 calls before retries.
+
+| Team | What differs among the three agents? | Conditions per task |
+|---|---|---:|
+| Single-family baseline | Same model, prompt and temperature; separate responses | 3 |
+| Mixed families | Model family only: DeepSeek, Kimi, GLM | 1 |
+| Varied prompts | One family, three prompt preferences: explore, optimize, audit | 3 |
+| Varied decoding | One family, three temperatures: 0.1, 0.4, 0.9 | 3 |
+
+The screen asks which team scores higher. To distinguish the benefit of **variation** from the benefit of one particular prompt or temperature, the [follow-up controls](docs/GUIDE.md) also run teams where all three agents use the same setting. Model family is a proxy for different weights, not an intervention on weights alone.
+
+## Evidence from the completed V3 study
+
+The archive contains **1,695 runs** across ADRS (4 tasks), AlphaEvolve (16), AlgoTune (55) and ALE-Bench (25). Scores below are normalized from 0 to 100 within each task and comparison, not percentages of tasks solved.
+
+- **[100 tasks, 3 agents × 4 rounds](results/v3_analysis/v3_meta.json).** Mean scores were **43.8, 56.3 and 57.1** for one, two and three families respectively. The two- versus three-family difference was inconclusive (`p = 0.65`).
+- **[40 tasks, 3 agents × 16 rounds](results/v3_analysis/v3_iso_meta.json).** The mixed team scored **69.8 vs. 50.1** after the [AlgoTune timing audit](results/v3_analysis/algotune_fresh_v2_audit.json): **+19.7 points**, 27 wins, 12 losses and 1 tie (`p = 0.00032`). The original comparison was 71.6 vs. 49.5. The audit re-timed 192 previously selected AlgoTune submissions on distinct inputs; it did not rerun the search.
+- **[28 tasks, 12 agents × 4 rounds](results/v3_analysis/v3_iso_meta.json).** Comparing shared and independent teams did not establish that communication benefits mixed teams more than single-family teams (interaction `p = 0.135` originally, `p = 0.162` after the timing audit).
+
+## Reproduce and preview
+
+On Linux with Python 3.10+, these commands require no model key and send no model requests:
 
 ```bash
 bash scripts/setup_env.sh
-.venv/bin/python scripts/run.py --preset screen --dry-run
+.venv/bin/python -m swarm_diversity.analysis v3           # 100-task family comparison
+.venv/bin/python -m swarm_diversity.analysis iso_audited  # 40-task comparison with corrected timings
+.venv/bin/python scripts/run.py --preset screen --dry-run # Preview the 24-task follow-up
 ```
 
-The runner only sends requests with `--execute` and an explicit budget. See the [experiment guide](docs/GUIDE.md) for controls, staged presets, isolation and resume behavior.
-
-## Findings
-
-**Prompt and decoding comparisons are ready to run (`TBD`).** The following results come from the completed weight-heterogeneity V3 study:
-
-- Across [100 tasks](results/v3_analysis/v3_meta.json) at 3 agents × 4 rounds, mean 0–100 normalized OOD scores rose from **43.8** ($K_w=1$) to **56.3** ($K_w=2$, $p = 3.1 \times 10^{-5}$) and **57.1** ($K_w=3$, $p = 6.2 \times 10^{-4}$); the difference between two and three families was inconclusive ($p = 0.65$).
-- Across [40 tasks](results/v3_analysis/v3_iso_meta.json) at 3 agents × 16 rounds, three families scored **71.6 vs. 49.5** ($p = 4.4 \times 10^{-5}$) on archived timings, and **69.8 vs. 50.1** (**+19.7**, 27W–12L, $p = 3.2 \times 10^{-4}$) after offline single-shot [`fresh_v2` re-evaluation](results/v3_analysis/algotune_fresh_v2_audit.json) of all 192 historical AlgoTune-12 champions (removing repeated-input memoization: `N=3×R=16` OOD `73.9×` vs. `48.3×`, Test `106.4×`). Verified gains also hold on ALE-Bench-8 (**+455 Elo**, $p = 0.0156$) and AlphaEvolve-16 ($p = 0.0245$). The 28-task communication interaction was not statistically significant ($p = 0.135$).
+See the [experiment guide](docs/GUIDE.md) for exact model IDs, scoring, controls, isolation and resume behavior. The runner requires `--execute` and an explicit budget for live inference.

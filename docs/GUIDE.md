@@ -2,11 +2,13 @@
 
 ## 1. One question, staged comparisons
 
-**How much does heterogeneity matter in self-organizing LLM swarms, and how much of that gain comes from model weights versus prompts or decoding?**
+**How much does mixing model families improve a self-organizing LLM swarm, and how much of that gain can one family recover by varying prompts or sampling temperatures?**
 
-We first measure the magnitude of weight heterogeneity across progressive family counts ($K_w = 1 \to 2 \to 3$), swarm size, and 48-call depth, then test how much of that gain can be recovered within a single model family by varying prompt preferences or sampling temperatures at **3 agents × 16 rounds** (48 call slots).
+**Completed study.** The [100-task V3 comparison](../results/v3_analysis/v3_meta.json) varies the number of model families ($K_w = 1, 2, 3$) at three agents and four rounds. A separate [40-task comparison](../results/v3_analysis/v3_iso_meta.json) holds the number of calls at 48 and trades team size for rounds. The 3 × 16 configuration had the largest observed three-family versus one-family gap of the three fully matched configurations. That observation motivates the follow-up; it does not establish that 3 × 16 is universally optimal.
 
-The default comparison pool uses **AlphaEvolve-16 + ALE-Bench-8 (24 tasks)** because both show strong, clean cross-family effects at 3 × 16 (`p = 0.0245` and `p = 0.0156`) with fast deterministic evaluators and zero repeated-input caching artifacts. AlgoTune-12 (under the fixed `fresh_v2` timer) can be opted in with `--benchmarks alphaevolve alebench algotune`.
+**Planned follow-up.** At **3 agents × 16 rounds**, the default screen uses **AlphaEvolve-16 + ALE-Bench-8**. In the historical 3 × 16 runs, the mixed team beat the mean single-family score on 11 of 16 mathematical tasks (two ties) and 7 of 8 programming contests. The paired two-sided Wilcoxon tests on the native held-out scores gave `p = 0.0245` and `p = 0.0156`, respectively. These results informed benchmark selection, so the screen targets settings with an observed family advantage. It uses new baselines and does not reuse archived scores as controls.
+
+Both benchmarks evaluate the submitted solution directly rather than using a speedup on repeated inputs as the objective. To include AlgoTune-12 with the `fresh_v2` timer, add `--benchmarks alphaevolve alebench algotune`. The [task lists and rosters](../src/swarm_diversity/config.py) and [preset definitions](../src/swarm_diversity/plan.py) specify the exact comparison.
 
 Run in gated stages into the same output root so earlier runs are automatically reused:
 
@@ -30,7 +32,23 @@ Run in gated stages into the same output root so earlier runs are automatically 
 
 The optional family × prompt analysis crosses both factors (9 + 3 + 3 + 3 conditions). Three cyclic assignments cover all family–prompt pairs in the fully mixed cell. Agent positions rotate by task. The optional communication analysis compares the family gain with and without peer visibility. Scale and depth are historical robustness checks, not separate primary questions.
 
-Report each benchmark separately: log OOD speedup for AlgoTune (use the reference at 1× for invalid or slower outputs, report invalid counts) and private Elo for ALE-Bench. Differences in log speedup correspond to log ratios. Comparisons use complete matched task blocks, list included tasks, and mark missing contrasts `TBD`. Do not choose primary tasks based on screening scores.
+Report each benchmark separately: held-out construction score for AlphaEvolve, private Elo for ALE-Bench and, if included, log OOD speedup for AlgoTune (use the reference at 1× for invalid or slower outputs, report invalid counts). Differences in log speedup correspond to log ratios. Comparisons use complete matched task blocks, list included tasks, and mark missing contrasts `TBD`. Do not choose primary tasks based on screening scores.
+
+### Reproducing the historical comparisons
+
+```bash
+.venv/bin/python -m swarm_diversity.analysis v3           # 100 tasks, original timings
+.venv/bin/python -m swarm_diversity.analysis iso          # 48 calls, original timings
+.venv/bin/python -m swarm_diversity.analysis iso_audited  # 48 calls, audited AlgoTune timings
+```
+
+`iso_audited` reads the [192 stored re-evaluations](../results/v3_analysis/algotune_fresh_v2_audit.json) and prints JSON. It checks the original validity and speedup for every matched task and condition before substituting the new test and OOD measurements. It neither runs submitted code nor changes which solution won on development data. The 192 records cover 12 AlgoTune tasks × 4 teams × 4 configurations, including the independent 12 × 4 control.
+
+Read the results as three distinct comparisons:
+
+- `primary_40t`: Each task has 12 scores, four teams at each of 3 × 16, 6 × 8 and 12 × 4. Within a task, scale those scores to 0–100 before averaging the three single-family scores. Compare that mean with the mixed team on the same task, then average the paired differences over 40 tasks.
+- `selection_native_n3r16`: Reproduce the task lists, wins, losses, ties and paired tests behind the 24-task selection using native scores, not the 0–100 scale.
+- `causal_2x2`: Compare shared versus independent teams at 12 × 4 on 28 matched tasks. The audited report omits boundary configurations without re-timed results.
 
 ## 2. Model and execution settings
 

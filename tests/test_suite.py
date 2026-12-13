@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from swarm_diversity.analysis import paired_stats, run_iso, run_v3
+from swarm_diversity.analysis import _iso_metrics, paired_stats, run_iso, run_v3
 from swarm_diversity.benchmarks import ADRS_4_TASKS, ALPHAEVOLVE_16_TASKS, evaluate_adrs, evaluate_alphaevolve, load_algotune_task, verify_cython_toolchain
 from swarm_diversity.benchmarks.alebench import RelativeResultsTable
 from swarm_diversity.client import FatalAuthError, LLMResponse, OpenAICompatibleClient, _AdaptiveLimiter, resolve_chat_completions_url, resolve_model_id
@@ -168,7 +168,18 @@ def test_client_cli_and_analysis() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         v3 = run_v3(Path(td))
+        audited = _iso_metrics(audited=True)
         iso = run_iso(Path(td))
+        assert (Path(td) / "fig_v3_iso_optimality.png").is_file()
+    deep = audited["primary_40t"][2]
+    assert deep["key"] == "N3_R16" and (deep["wins"], deep["losses"], deep["ties"]) == (27, 12, 1)
+    assert [round(deep[k], 1) for k in ("hetero_0_100", "homo_0_100", "delta")] == [69.8, 50.1, 19.7]
+    assert round(deep["p"], 5) == 0.00032
+    assert "boundary_probes" not in audited
+    selection = audited["selection_native_n3r16"]
+    for name, n, wins, p in (("AlphaEvolve", 16, 11, 0.0245), ("ALE-Bench", 8, 7, 0.0156)):
+        stats = selection[name]
+        assert (stats["n"], stats["wins"], round(stats["p"], 4)) == (n, wins, p)
     assert v3["total_tasks"] == 100 and round(v3["groups"][0]["score_0_100"], 1) == 43.8 and round(v3["groups"][2]["score_0_100"], 1) == 57.1
     assert round(iso["primary_40t"][2]["hetero_0_100"], 1) == 71.6 and round(iso["primary_40t"][2]["homo_0_100"], 1) == 49.5
 

@@ -163,18 +163,56 @@ def run_v3(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
     return meta
 
 
-def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
-    """Iso-Budget B=48 (N x R = 48) optimality curve, Causal 2x2 DiD, and Wave 2 boundary probes."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    topos = {
-        "N48_R1": ("N=48×R=1", 48, 1, SUITE_ID_MAP["v3_n48_r1"]), "N24_R2": ("N=24×R=2", 24, 2, SUITE_ID_MAP["v3_n24_r2"]),
-        "I12_R4": ("I=12×R=4", 12, 4, SUITE_ID_MAP["v3_i12_r4"]), "N12_R4": ("N=12×R=4", 12, 4, SUITE_ID_MAP["v3_n12"]),
-        "N6_R8": ("N=6×R=8", 6, 8, SUITE_ID_MAP["v3_n6_r8"]), "N3_R16": ("N=3×R=16", 3, 16, SUITE_ID_MAP["v3_n3_r16"]),
-        "S1_R48": ("N=1×R=48", 1, 48, SUITE_ID_MAP["v3_s1_r48"]),
-    }
+_ISO_TOPOS = {
+    "N48_R1": ("N=48×R=1", 48, 1, SUITE_ID_MAP["v3_n48_r1"]),
+    "N24_R2": ("N=24×R=2", 24, 2, SUITE_ID_MAP["v3_n24_r2"]),
+    "I12_R4": ("I=12×R=4", 12, 4, SUITE_ID_MAP["v3_i12_r4"]),
+    "N12_R4": ("N=12×R=4", 12, 4, SUITE_ID_MAP["v3_n12"]),
+    "N6_R8": ("N=6×R=8", 6, 8, SUITE_ID_MAP["v3_n6_r8"]),
+    "N3_R16": ("N=3×R=16", 3, 16, SUITE_ID_MAP["v3_n3_r16"]),
+    "S1_R48": ("N=1×R=48", 1, 48, SUITE_ID_MAP["v3_s1_r48"]),
+}
+
+
+def _apply_timing_audit(blocks: dict, audit: dict) -> None:
+    """Replace only held-out timings in the local ISO comparison, never cached source records."""
+    if audit.get("timing_protocol") != "fresh_v2":
+        raise ValueError("Expected the fresh_v2 AlgoTune audit")
+    expected = {(topo, cid, task) for topo in blocks
+                for cid in _ISO_TOPOS[topo][3] for task in ALGOTUNE_SCALE12_NAMES}
+    available = {(topo, cid, task) for topo, teams in blocks.items()
+                 for cid, tasks in teams.items() for task in tasks}
+    if expected != available:
+        raise ValueError("Archived AlgoTune winners do not match the audit task and team roster")
+    for row in audit["runs"]:
+        topo, cid, task = row["topo"], row["condition_id"], row["task_name"]
+        key = topo, cid, task
+        if key not in expected:
+            raise ValueError(f"Unexpected or duplicate audit entry: {key}")
+        expected.remove(key)
+        record = blocks[topo][cid][task].copy()
+        for split in ("test", "ood"):
+            speed, valid = f"{split}_speedup", f"best_valid_{split}"
+            if record[speed] != row[f"old_{speed}"] or record[valid] != row[f"old_{split}_valid"]:
+                raise ValueError(f"Audit does not match the archived {split} result: {key}")
+            ok, value = row[f"fresh_{split}_valid"], row[f"fresh_{speed}"]
+            if not isinstance(ok, bool) or (ok and not (math.isfinite(value) and value > 0)):
+                raise ValueError(f"Invalid audited {split} result: {key}")
+            record[valid], record[speed] = ok, value if ok else 1.0
+        blocks[topo][cid][task] = record
+    if expected:
+        raise ValueError(f"Incomplete AlgoTune audit: {len(expected)} missing entries")
+
+
+def _iso_metrics(*, audited: bool = False) -> dict[str, Any]:
+    """Use the same matched tasks and normalization for original and re-timed winners."""
+    topos = _ISO_TOPOS
     tag_map = {"N48_R1": "n48r1", "N24_R2": "n24r2", "I12_R4": "i12", "N6_R8": "n6r8", "N3_R16": "n3r16", "S1_R48": "s1r48"}
     bm_prefix = {"ADRS": ("adrs", "v3_adrs_scale"), "AlphaEvolve": ("ae", "v3_alphaevolve_scale"),
                  "AlgoTune": ("at", "v3_algotune_scale"), "ALE-Bench": ("ale", "v3_alebench_scale")}
+    p_topos = ["N12_R4", "N6_R8", "N3_R16"]
+    # Boundary probes were not re-timed. Never mix them into an audited run.
+    selected = [*p_topos, "I12_R4"] if audited else list(topos)
 
     def _load(bm: str, tk: str) -> dict[str, dict[str, dict[str, Any]]]:
         tkey, _ = _OOD_FN[bm]
@@ -183,6 +221,8 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
         by_c: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         for r in _iter_runs(p):
             if r.get("condition_id") in cids:
+                if audited and r[tkey] in by_c[r["condition_id"]]:
+                    raise ValueError(f"Duplicate archived result in {p}: {r[tkey]}/{r['condition_id']}")
                 by_c[r["condition_id"]][r[tkey]] = r
         if not all(by_c[c] for c in cids):
             return {}
@@ -191,9 +231,12 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
 
     _preload_summaries([
         REPO_ROOT / ("results/" + (bm_prefix[bm][1] if tk == "N12_R4" else f"v3_iso_{bm_prefix[bm][0]}_{tag_map[tk]}") + "/runs.jsonl.gz")
-        for bm in bm_prefix for tk in topos
+        for bm in bm_prefix for tk in selected
     ])
-    loaded = {b: {tk: _load(b, tk) for tk in topos} for b in bm_prefix}
+    loaded = {b: {tk: _load(b, tk) for tk in selected} for b in bm_prefix}
+    if audited:
+        path = REPO_ROOT / "results/v3_analysis/algotune_fresh_v2_audit.json"
+        _apply_timing_audit(loaded["AlgoTune"], json.loads(path.read_bytes()))
 
     def _native(bm: str, tk: str, by_c: dict[str, dict[str, dict[str, Any]]], ts: list[str]) -> dict[str, float]:
         hc, kc = topos[tk][3][:3], topos[tk][3][3]
@@ -227,8 +270,9 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
                 nat[bm][tk] = _native(bm, tk, loaded[bm][tk], ts)
         return vecs, dict(nat)
 
-    p_topos = ["N12_R4", "N6_R8", "N3_R16"]
     p_vecs, p_nat = _pool(p_topos)
+    if audited and len(p_vecs["N3_R16"]["homo"]) != 40:
+        raise ValueError("The audited comparison requires all 40 matched tasks")
     p_rows = [{
         "key": tk, "label": topos[tk][0], "N": topos[tk][1], "R": topos[tk][2], "n_tasks": len(p_vecs[tk]["homo"]),
         "homo_0_100": float(np.mean(p_vecs[tk]["homo"])), "hetero_0_100": float(np.mean(p_vecs[tk]["hetero"])),
@@ -244,10 +288,32 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
         "did_interaction": paired_stats([a - b for a, b in zip(ks, ki)], [a - b for a, b in zip(hs, hi)], seed=202604),
         "native": did_nat,
     }
+    if audited:
+        # The follow-up was chosen using historical *native* scores, not the
+        # normalized 40-task outcome or any new prompt/temperature observations.
+        fixed, mixed = topos["N3_R16"][3][:3], topos["N3_R16"][3][3]
+        selection = {}
+        for bm in ("AlphaEvolve", "ALE-Bench"):
+            teams = loaded[bm]["N3_R16"]
+            score = _OOD_FN[bm][1]
+            selection[bm] = _contrast(
+                {t: score(row) for t, row in teams[mixed].items()},
+                {t: fmean(score(teams[c][t]) for c in fixed) for t in teams[mixed]},
+            )
+        return {"algotune_timing": "fresh_v2", "primary_40t": p_rows, "primary_native": p_nat,
+                "causal_2x2": causal, "selection_native_n3r16": selection}
     probes = {bm: {tk: {"native": _native(bm, tk, loaded[bm][tk], sorted(next(iter(loaded[bm][tk].values()))))}
                    for tk in ("N48_R1", "N24_R2", "S1_R48") if loaded[bm][tk]} for bm in bm_prefix}
+    return {"primary_40t": p_rows, "primary_native": p_nat, "causal_2x2": causal, "boundary_probes": probes}
 
-    meta = {"primary_40t": p_rows, "primary_native": p_nat, "causal_2x2": causal, "boundary_probes": probes}
+
+def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
+    """Reproduce the historical 48-call comparison with the original timings."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = _iso_metrics()
+    p_rows, p_nat = meta["primary_40t"], meta["primary_native"]
+    causal, probes = meta["causal_2x2"], meta["boundary_probes"]
+    did_nat = causal["native"]
     (out_dir / "v3_iso_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     md = ["# SwarmHetero V3: 48-call allocation and communication contrasts", "",
           "| Topology | Tasks | Homo (0-100) | **Hetero (0-100)** | Δ [95% CI] | p |", "|---|---:|---:|---:|---:|---:|"]
@@ -274,7 +340,7 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
             x2 = np.arange(len(at_pts))
             ax[1].plot(x2, [v["homo_ood_gm"] for _, v in at_pts], "o--", lw=2.3, color="#ef4444", label="Homo OOD")
             ax[1].plot(x2, [v["hetero_ood_gm"] for _, v in at_pts], "s-", lw=2.7, color="#16a34a", label="Hetero OOD")
-            ax[1].set_xticks(x2); ax[1].set_xticklabels([topos[k][0] for k, _ in at_pts], fontsize=8); ax[1].set_title("B. AlgoTune R=1->16", fontweight="bold"); ax[1].legend(); ax[1].grid(alpha=0.25)
+            ax[1].set_xticks(x2); ax[1].set_xticklabels([_ISO_TOPOS[k][0] for k, _ in at_pts], fontsize=8); ax[1].set_title("B. AlgoTune R=1->16", fontweight="bold"); ax[1].legend(); ax[1].grid(alpha=0.25)
         if "AlgoTune" in did_nat:
             a = did_nat["AlgoTune"]; bx = np.array([0, 1])
             ax[2].bar(bx - 0.17, [a["I12_R4"]["homo_ood_gm"], a["I12_R4"]["hetero_ood_gm"]], width=0.34, color="#94a3b8", label="No-Board Indep")
@@ -476,7 +542,7 @@ def run_three_axis(results_dir: Path = REPO_ROOT / "runs/r0") -> dict[str, Any]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="three_axis",
-                        choices=("three_axis", "v3", "iso", "forensics", "all"))
+                        choices=("three_axis", "v3", "iso", "iso_audited", "forensics", "all"))
     parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "runs/r0",
                         help="Input root for fresh three-axis comparisons only")
     args = parser.parse_args()
@@ -487,6 +553,8 @@ if __name__ == "__main__":
     if mode in ("iso", "all"):
         m = run_iso()
         print("[iso] " + " | ".join(f"{r['label']}: H={r['homo_0_100']:.1f} vs K3={r['hetero_0_100']:.1f} (p={r['p']:.3g})" for r in m["primary_40t"]))
+    if mode == "iso_audited":
+        print(json.dumps(_iso_metrics(audited=True), indent=2, allow_nan=False))
     if mode in ("forensics", "all"):
         run_forensics()
     if mode in ("three_axis", "all"):

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from swarm_diversity.archive import (
+    count_transport_errors, decode_json, encode_record, index_merged, iter_jsonl_records,
+    load_summaries, run_status, summary, write_archive,
+)
 from swarm_diversity.benchmarks import ADRS_4_TASKS, ALPHAEVOLVE_16_TASKS
 from swarm_diversity.client import resolve_chat_completions_url, resolve_model_id
 from swarm_diversity.config import (
@@ -16,10 +18,6 @@ from swarm_diversity.config import (
     MODELS, PROMPT_POSTURES, RESULTS_DIR, SUITE_ID_MAP, TASKS_BY_NAME,
 )
 from swarm_diversity.progress import RunJournal, digest
-from swarm_diversity.swarm import count_transport_errors, iter_jsonl_records, write_deterministic_gz
-
-_PLAN_IDX_DIR = Path(os.environ.get("SWARM_PLAN_CACHE", "/tmp/bmk_cache/plan_idx"))
-_MEM_PLAN_CACHE: dict[tuple[str, int, int], list[dict]] = {}
 
 TASKS = {
     "adrs": ADRS_4_TASKS, "alphaevolve": ALPHAEVOLVE_16_TASKS,
@@ -135,55 +133,52 @@ def protocol_id(context: str, output_limit: int | None, repeat_id: int) -> str:
     })
 
 
-def sources(directory: Path):
+def sources(directory: Path, *, summaries: bool = False, consumed: list[Path] | None = None):
     """Read a canonical archive, old per-core shards and unmerged atomic records."""
-    directories = [directory, *sorted(directory.parent.glob(f"{directory.name}_c[0-9]*"))]
-    if directory.name == "v3_openended_n18":
-        directories.extend(directory.parent / f"v3_{bm}_n18" for bm in ("adrs", "alphaevolve"))
-    for src in directories:
+    read = load_summaries if summaries else iter_jsonl_records
+    for src in _source_dirs(directory):
         for name in ("runs.jsonl.gz", "runs.jsonl"):
-            yield from iter_jsonl_records(src / name)
+            yield from read(src / name)
         for file in sorted((src / ".records").glob("*.json")):
-            yield json.loads(file.read_bytes())
-
-
-def run_status(record: dict, cond) -> str:
-    steps = record.get("steps", [])
-    if (record.get("total_calls", len(steps)) != len(steps) or
-            record.get("mode", cond.mode) != cond.mode or
-            len(steps) != cond.swarm_size * cond.rounds):
-        return "partial"
-    if any(
-        s.get("round_idx") != i // cond.swarm_size + 1 or s.get("agent_idx") != i % cond.swarm_size
-        for i, s in enumerate(steps)
-    ):
-        return "partial"
-    if count_transport_errors(record) >= len(steps) / 4 or any(
-        s.get("finish_reason") in ("http_error", "error") and
-        any(token in str(s.get("error")) for token in ("401", "403")) for s in steps
-    ):
-        return "flagged"
-    return "complete"
+            record = decode_json(file.read_bytes())
+            if consumed is not None and src == directory:
+                consumed.append(file)
+            yield summary(record) if summaries else record
 
 
 def consolidate(directory: Path, task_key: str) -> int:
     """Preserve all conditions and prefer complete runs, never higher scores."""
-    records = {}
-    quality = {}
-    for r in sources(directory):
-        key = r["condition_id"], r[task_key]
-        if key in records and records[key].get("protocol") != r.get("protocol"):
-            raise ValueError(f"Cannot merge incompatible protocols for {key}")
-        cond = CONDITIONS_BY_ID.get(key[0])
-        status = run_status(r, cond) if cond else "complete"
-        rank = (("complete", "flagged", "partial").index(status), count_transport_errors(r))
-        if key not in records or rank < quality[key]:
-            records[key], quality[key] = r, rank
-    if records:
-        write_deterministic_gz(directory / "runs.jsonl.gz", (records[k] for k in sorted(records)))
-        for path in (directory / ".records").glob("*.json"):
-            path.unlink()
-    return len(records)
+    winners, consumed = {}, []
+    # Shards need not be sorted. Retain summaries and offsets, not every step's code.
+    with tempfile.TemporaryFile() as spool:
+        for record in sources(directory, consumed=consumed):
+            key = record["condition_id"], record[task_key]
+            row = summary(record)
+            status = row.get("_run_status", "partial") if key[0] in CONDITIONS_BY_ID else "complete"
+            rank = (("complete", "flagged", "partial").index(status), count_transport_errors(record))
+            if key in winners:
+                old_rank, old_row, _ = winners[key]
+                if old_row.get("protocol") != row.get("protocol"):
+                    raise ValueError(f"Cannot merge incompatible protocols for {key}")
+                if old_rank <= rank:
+                    continue
+            winners[key] = rank, row, spool.tell()
+            spool.write(encode_record(record))
+        if not winners:
+            return 0
+        ordered = [winners[k] for k in sorted(winners)]
+
+        def lines():
+            for _, _, offset in ordered:
+                spool.seek(offset)
+                yield spool.readline()
+
+        path = directory / "runs.jsonl.gz"
+        write_archive(path, lines())
+        index_merged(path, [row for _, row, _ in ordered])
+    for file in consumed:
+        file.unlink()
+    return len(winners)
 
 
 @dataclass
@@ -194,51 +189,6 @@ class Plan:
     calls: int
     saved: int
     flagged: int
-
-
-def _cached_plan_rows(file_path: Path, task_key: str) -> list[dict]:
-    """Stat-validated index of `(condition_id, task, protocol, status)` for fast dry-runs."""
-    if not file_path.exists():
-        return []
-    st = file_path.stat()
-    resolved = str(file_path.resolve())
-    mkey = (resolved, st.st_mtime_ns, st.st_size)
-    if (hit := _MEM_PLAN_CACHE.get(mkey)) is not None:
-        return hit
-    use_disk = os.environ.get("SWARM_DISABLE_DISK_CACHE") != "1"
-    idx_file = None
-    if use_disk:
-        h = hashlib.sha256(f"plan_v1:{resolved}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:28]
-        idx_file = _PLAN_IDX_DIR / f"{h}.json"
-        if idx_file.is_file():
-            try:
-                rows = json.loads(idx_file.read_bytes())
-                _MEM_PLAN_CACHE[mkey] = rows
-                return rows
-            except Exception:
-                pass
-    rows = []
-    for r in iter_jsonl_records(file_path):
-        cid = r["condition_id"]
-        cond = CONDITIONS_BY_ID.get(cid)
-        rows.append({
-            "cid": cid,
-            "task_name": r.get("task_name"),
-            "problem_id": r.get("problem_id"),
-            "protocol": r.get("protocol"),
-            "status": run_status(r, cond) if cond else "complete",
-        })
-    _MEM_PLAN_CACHE[mkey] = rows
-    if idx_file is not None:
-        try:
-            idx_file.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="wb", dir=idx_file.parent, delete=False) as tf:
-                tmp = Path(tf.name)
-                tf.write(json.dumps(rows, separators=(",", ":")).encode("utf-8"))
-            os.replace(tmp, idx_file)
-        except OSError:
-            pass
-    return rows
 
 
 def _source_dirs(directory: Path) -> list[Path]:
@@ -257,37 +207,23 @@ def plan(study: Study, directory: Path, protocol: str, *, archive: bool = False,
     if archive and directory != RESULTS_DIR / study.name:
         locations.append(RESULTS_DIR / study.name)
     for location in locations:
-        for src in _source_dirs(location):
-            for name in ("runs.jsonl.gz", "runs.jsonl"):
-                for row in _cached_plan_rows(src / name, study.task_key):
-                    cid, task, proto, status = row["cid"], row[study.task_key], row["protocol"], row["status"]
-                    if location == directory and proto not in (None, protocol):
-                        raise ValueError(f"Protocol changed in {directory}; choose another results directory")
-                    key = task, cid
-                    if key in wanted:
-                        if status == "complete":
-                            complete.add(key)
-                        elif status == "flagged":
-                            flagged.add(key)
-            for file in sorted((src / ".records").glob("*.json")):
-                record = json.loads(file.read_bytes())
-                cid = record["condition_id"]
-                key = record[study.task_key], cid
-                if location == directory and record.get("protocol") not in (None, protocol):
-                    raise ValueError(f"Protocol changed in {directory}; choose another results directory")
-                if key in wanted:
-                    status = run_status(record, CONDITIONS_BY_ID[cid])
-                    if status == "complete":
-                        complete.add(key)
-                    elif status == "flagged":
-                        flagged.add(key)
+        for row in sources(location, summaries=True):
+            if location == directory and row.get("protocol") not in (None, protocol):
+                raise ValueError(f"Protocol changed in {directory}; choose another results directory")
+            key = row[study.task_key], row["condition_id"]
+            if key in wanted:
+                if row.get("_run_status") == "complete":
+                    complete.add(key)
+                elif row.get("_run_status") == "flagged":
+                    flagged.add(key)
     flagged -= complete
     pending = [key for key in keys if key not in complete and (repair or key not in flagged)]
     remaining, saved = 0, 0
+    has_checkpoints = (directory / ".progress").is_dir()
     for task, cid in pending:
-        cond = study.condition(task, cid)
+        cond = CONDITIONS_BY_ID[cid]
         remaining += cond.swarm_size * cond.rounds
-        if (directory / ".progress").exists():
-            steps, replies = RunJournal(directory, task, cond, protocol).restore()
+        if has_checkpoints:
+            steps, replies = RunJournal(directory, task, study.condition(task, cid), protocol).restore()
             saved += len(steps) + len(replies)
     return Plan(study, directory, pending, remaining - saved, saved, len(flagged))

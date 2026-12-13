@@ -13,6 +13,8 @@ dependencies = [
     "numpy",
     "scipy",
     "httpx",
+    "isal>=1.9.1",
+    "msgspec>=0.23.0",
     "matplotlib",
     "networkx",
     "pandas",

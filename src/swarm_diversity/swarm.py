@@ -5,26 +5,24 @@ from __future__ import annotations
 import ast
 import asyncio
 import fcntl
-import gzip
 import hashlib
 import inspect
-import json
 import math
 import os
 import re
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, IO, Iterable, Protocol, Sequence
+from typing import Any, Callable, IO, Protocol, Sequence
 
 import numpy as np
 
+from swarm_diversity.archive import count_transport_errors, iter_jsonl_records, write_deterministic_gz
 from swarm_diversity.client import LLMResponse, OpenRouterClient
 from swarm_diversity.config import ConditionSpec, PROMPT_POSTURES
 from swarm_diversity.progress import RunJournal
@@ -60,21 +58,6 @@ def acquire_runner_lock(out_dir: Path, label: str) -> IO[str]:
     return fp
 
 
-def iter_jsonl_records(path: Path) -> Iterable[dict[str, Any]]:
-    """Missing sources are normal; silently dropping corrupt runs is not."""
-    if not path.exists():
-        return
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8") as f:
-        for num, line in enumerate(f, 1):
-            if not line.strip():
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid record at {path}:{num}; repair before resuming") from exc
-
-
 def load_completed_keys(out_dir: Path, task_key: str) -> set[tuple[str, str]]:
     return {
         (r["condition_id"], r[task_key])
@@ -82,34 +65,6 @@ def load_completed_keys(out_dir: Path, task_key: str) -> set[tuple[str, str]]:
         for r in iter_jsonl_records(out_dir / fn)
         if r.get("condition_id") and r.get(task_key)
     }
-
-
-def count_transport_errors(rec: dict[str, Any]) -> int:
-    return sum(
-        1 for s in rec.get("steps", [])
-        if s.get("finish_reason") in ("error", "http_error")
-        or (not s.get("code") and not s.get("board_note") and
-            s.get("completion_tokens") == 0 and s.get("estimated_usd") == 0.0)
-    )
-
-
-def write_deterministic_gz(out_gz: Path, records: Iterable[dict[str, Any]]) -> bool:
-    """Stream to a temporary file; do not hold a second copy of the dataset in RAM."""
-    import filecmp
-    out_gz.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=out_gz.parent, delete=False) as raw_f:
-        tmp = Path(raw_f.name)
-        try:
-            with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_f, mtime=0) as gz:
-                for record in records:
-                    gz.write((json.dumps(record) + "\n").encode())
-            raw_f.flush()
-            if out_gz.exists() and filecmp.cmp(tmp, out_gz, shallow=False):
-                return False
-            os.replace(tmp, out_gz)
-            return True
-        finally:
-            tmp.unlink(missing_ok=True)
 
 
 def compress_run_dir_deterministic(out_dir: Path, task_key: str) -> Path | None:

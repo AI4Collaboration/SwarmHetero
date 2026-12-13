@@ -4,15 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
-import os
-import tempfile
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import fmean
 from typing import Any
@@ -20,13 +16,12 @@ from typing import Any
 import numpy as np
 from scipy.stats import wilcoxon
 
+from swarm_diversity.archive import (
+    iter_jsonl_records, load_summaries as _load_run_summaries, preload_summaries as _preload_summaries,
+)
 from swarm_diversity.benchmarks.alphaevolve import ALPHAEVOLVE_16_TASKS
 from swarm_diversity.config import ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP
-from swarm_diversity.plan import AXES, run_status
-from swarm_diversity.swarm import iter_jsonl_records
-
-_ANALYSIS_IDX_DIR = Path(os.environ.get("SWARM_ANALYSIS_CACHE", "/tmp/bmk_cache/analysis_idx"))
-_MEM_SUMMARY_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+from swarm_diversity.plan import AXES
 
 _OOD_FN = {
     "ADRS": ("task_name", lambda r: float(r.get("sealed_score", 0.0))),
@@ -34,61 +29,6 @@ _OOD_FN = {
     "AlgoTune": ("task_name", lambda r: math.log(max(float(r.get("ood_speedup", 1.0)), 1.0))),
     "ALE-Bench": ("problem_id", lambda r: float(r.get("priv_performance", 0.0))),
 }
-
-
-def _strip_record_summary(record: dict[str, Any]) -> dict[str, Any]:
-    cid = record.get("condition_id")
-    has_steps = "steps" in record
-    status = run_status(record, CONDITIONS_BY_ID[cid]) if (has_steps and cid in CONDITIONS_BY_ID) else None
-    out = {k: v for k, v in record.items() if k not in ("steps", "best_code")}
-    if has_steps:
-        out["_has_steps"] = True
-        out["_run_status"] = status
-    return out
-
-
-def _load_run_summaries(path: Path) -> list[dict[str, Any]]:
-    """Load stripped run summaries using a stat-validated (mtime_ns, size) index cache."""
-    if not path.exists():
-        return []
-    st = path.stat()
-    resolved = str(path.resolve())
-    mkey = (resolved, st.st_mtime_ns, st.st_size)
-    if (hit := _MEM_SUMMARY_CACHE.get(mkey)) is not None:
-        return hit
-    use_disk = os.environ.get("SWARM_DISABLE_DISK_CACHE") != "1"
-    idx_file = None
-    if use_disk:
-        h = hashlib.sha256(f"v1:{resolved}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:28]
-        idx_file = _ANALYSIS_IDX_DIR / f"{h}.json"
-        if idx_file.is_file():
-            try:
-                rows = json.loads(idx_file.read_bytes())
-                _MEM_SUMMARY_CACHE[mkey] = rows
-                return rows
-            except Exception:
-                pass
-    rows = [_strip_record_summary(rec) for rec in iter_jsonl_records(path)]
-    _MEM_SUMMARY_CACHE[mkey] = rows
-    if idx_file is not None:
-        try:
-            idx_file.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="wb", dir=idx_file.parent, delete=False) as tf:
-                tmp = Path(tf.name)
-                tf.write(json.dumps(rows, separators=(",", ":")).encode("utf-8"))
-            os.replace(tmp, idx_file)
-        except OSError:
-            pass
-    return rows
-
-
-def _preload_summaries(paths: list[Path]) -> None:
-    """Decompress cold archives in parallel across threads (zlib releases the GIL)."""
-    cold = [p for p in dict.fromkeys(paths) if p.exists()]
-    if len(cold) <= 1:
-        return
-    with ThreadPoolExecutor(max_workers=min(len(cold), os.cpu_count() or 4)) as ex:
-        list(ex.map(_load_run_summaries, cold))
 
 
 def _iter_runs(path: Path) -> Iterator[dict[str, Any]]:

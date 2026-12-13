@@ -297,7 +297,7 @@ def evaluate_alphaevolve(task_name: str, code: str, eval_sealed: bool = False, t
     except SyntaxError as exc:
         return AEEvalResult(False, 0.0, error=f"SyntaxError: {exc}")
     sp = AE_SPECS[task_name]
-    ckey = f"v2:{task_name}:{sp.dev_n}:{sp.ood_n}:{int(eval_sealed)}:{code}"
+    ckey = f"v3:{task_name}:{sp.dev_n}:{sp.ood_n}:{timeout_s}:{int(eval_sealed)}:{code}"
     if (cached := _AE_CACHE.get(ckey)) is not None:
         return AEEvalResult(bool(cached.get("valid")), float(cached.get("dev_score", 0.0)),
                             float(cached.get("ood_score", 0.0)), float(cached.get("dev_elapsed_s", 0.0)),
@@ -325,7 +325,8 @@ def evaluate_alphaevolve(task_name: str, code: str, eval_sealed: bool = False, t
             d = json.loads(out.strip().splitlines()[-1])
         except Exception as exc:
             return AEEvalResult(False, 0.0, error=f"JSON parse error: {exc}")
-    _AE_CACHE.put(ckey, d)
+    if d.get("valid"):
+        _AE_CACHE.put(ckey, d)
     return AEEvalResult(bool(d.get("valid")), float(d.get("dev_score", 0.0)), float(d.get("ood_score", 0.0)),
                         float(d.get("dev_elapsed_s", 0.0)), str(d.get("error", "")))
 

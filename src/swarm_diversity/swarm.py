@@ -159,6 +159,36 @@ async def eval_unique_async(items: Sequence[Any], fn: Callable[[Any], Any]) -> l
     return [table[x] for x in items]
 
 
+class EvaluationFlights:
+    """Share concurrent local evaluations on one adapter, never model responses."""
+
+    def __init__(self, semaphore: asyncio.Semaphore | None):
+        self.semaphore = semaphore
+        self.pending: dict[tuple[bool, str], asyncio.Task] = {}
+
+    async def run(self, sealed: bool, code: str, fn: Callable, *args):
+        key = sealed, code
+        job = self.pending.get(key)
+        if job is None:
+            async def evaluate():
+                if self.semaphore is None:
+                    return await asyncio.to_thread(fn, *args)
+                async with self.semaphore:
+                    return await asyncio.to_thread(fn, *args)
+
+            job = asyncio.create_task(evaluate())
+            self.pending[key] = job
+
+            def finished(done):
+                self.pending.pop(key, None)
+                if not done.cancelled():
+                    done.exception()  # Observe failures even if all waiters left.
+
+            job.add_done_callback(finished)
+        # Cancelling one interrupted run must not discard another run's work.
+        return await asyncio.shield(job)
+
+
 # --------------------------------------------------------------------------- #
 # 2. Realized Diversity K* = 2^{H(rho)} (Yang et al., 2026) & AST Features
 # --------------------------------------------------------------------------- #
@@ -608,13 +638,14 @@ class OpenEndedAdapter:
     valid_key = "dev_valid"
     higher_is_better = True
     code_feat_fn = staticmethod(extract_ast_features)
-    _cache: OrderedDict[tuple[str, str, bool, str], tuple[bool, float, float, float, str]] = OrderedDict()
 
     def __init__(self, benchmark: str, task_name: str, domain: str, prompt_spec: str, system_prompt: str,
                  marker: str, eval_fn: Callable[[str, str, bool], tuple[bool, float, float, float, str]],
                  eval_sem: asyncio.Semaphore | None = None) -> None:
         self.benchmark, self.task_name, self.domain = benchmark, task_name, domain
         self._prompt_spec, self.system_prompt, self._marker, self._eval_fn, self.eval_sem = prompt_spec, system_prompt, marker, eval_fn, eval_sem
+        self._cache = OrderedDict()
+        self._flights = EvaluationFlights(eval_sem)
 
     def task_header(self) -> str:
         return self._prompt_spec
@@ -628,18 +659,16 @@ class OpenEndedAdapter:
     async def _eval(self, code: str, sealed: bool) -> tuple[bool, float, float, float, str]:
         if not code.strip():
             return False, 0.0, 0.0, 0.0, "No code submitted (coordinate_only)"
-        ck = (self.benchmark, self.task_name, sealed, hashlib.sha256(code.encode("utf-8")).hexdigest()[:24])
+        ck = (sealed, hashlib.sha256(code.encode()).digest())
         if ck in self._cache:
             self._cache.move_to_end(ck)
             return self._cache[ck]
-        if self.eval_sem:
-            async with self.eval_sem:
-                res = await asyncio.to_thread(self._eval_fn, self.task_name, code, sealed)
-        else:
-            res = await asyncio.to_thread(self._eval_fn, self.task_name, code, sealed)
+        res = await self._flights.run(sealed, code, self._eval_fn, self.task_name, code, sealed)
+        if not res[0]:
+            return res
         self._cache[ck] = res
         self._cache.move_to_end(ck)
-        if len(self._cache) > 8192:
+        if len(self._cache) > 512:
             self._cache.popitem(last=False)
         return res
 

@@ -31,7 +31,7 @@ import numpy as np
 from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ConditionSpec
 from swarm_diversity.fork_eval import fast_temp_dir
-from swarm_diversity.swarm import candidate_env, eval_unique_async, extract_cpp_features, parse_swarm_metadata
+from swarm_diversity.swarm import EvaluationFlights, candidate_env, eval_unique_async, extract_cpp_features, parse_swarm_metadata
 
 CACHE_DIR = Path("/tmp/bmk_cache/ale_bench")
 HF_BASE_URL = "https://huggingface.co/datasets/SakanaAI/ALE-Bench/resolve/main"
@@ -632,7 +632,7 @@ class ALEBenchAdapter:
     def __init__(self, prob: ALEProblem, eval_sem: asyncio.Semaphore | None = None) -> None:
         self.prob = prob
         self.ev = ALEEvaluator(prob, n_cores=len(_CORES))
-        self.eval_sem = eval_sem
+        self._flights = EvaluationFlights(eval_sem)
         self.higher_is_better = prob.score_type != "minimize"
 
     def task_header(self) -> str:
@@ -656,11 +656,9 @@ class ALEBenchAdapter:
     def turn_suffix(self) -> str:
         return f" (<= {0.80 * self.prob.time_limit:.2f}s)"
 
-    async def _run(self, fn) -> ALEEvalResult:
-        if self.eval_sem:
-            async with self.eval_sem:
-                return await asyncio.to_thread(fn)
-        return await asyncio.to_thread(fn)
+    async def _run(self, code: str, private: bool = False) -> ALEEvalResult:
+        fn = self.ev.evaluate_private if private else self.ev.evaluate_public
+        return await self._flights.run(private, code, fn, code)
 
     def _build_step(self, round_idx: int, a: int, mid: str, r: LLMResponse, code: str, res: ALEEvalResult) -> dict[str, Any]:
         meta = parse_swarm_metadata(r.content, has_code=bool(code))
@@ -685,7 +683,7 @@ class ALEBenchAdapter:
         else:
             task = inflight.get(code)
             if task is None:
-                task = asyncio.create_task(self._run(lambda c=code: self.ev.evaluate_public(c)))
+                task = asyncio.create_task(self._run(code))
                 inflight[code] = task
             res = await task
         return self._build_step(round_idx, agent_idx, mid, r, code, res)
@@ -693,14 +691,14 @@ class ALEBenchAdapter:
     async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
         codes = [extract_cpp_code(r.content) if ("```" in (r.content or "") or "#include" in (r.content or "")) else "" for r in resps]
         empty_res = ALEEvalResult(False, False, 0, len(self.prob.pub_case_files), 0, 0.0, 0.0, 0.0, "No code (coordinate_only)")
-        evals = await eval_unique_async(codes, lambda c: self._run(lambda c=c: self.ev.evaluate_public(c)) if c.strip() else asyncio.sleep(0, result=empty_res))
+        evals = await eval_unique_async(codes, lambda c: self._run(c) if c.strip() else asyncio.sleep(0, result=empty_res))
         return [self._build_step(round_idx, a, mid, r, code, res)
                 for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals))]
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         p = self.prob
         if best and best.get("code"):
-            priv = await self._run(lambda: self.ev.evaluate_private(best["code"]))
+            priv = await self._run(best["code"], private=True)
         else:
             lr = p.standings.n_humans
             priv = ALEEvalResult(False, False, 0, len(p.priv_case_files), 0, 0.0, 0.0, 0.0, private_rank=lr, private_performance=p.rank_perf.get_performance(lr))

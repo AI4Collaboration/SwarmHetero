@@ -29,11 +29,10 @@ from typing import Any
 
 from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ALGOTUNE_TASKS_DIR, ConditionSpec, RESULTS_DIR, TASKS_BY_NAME, TaskSpec
-from swarm_diversity.fork_eval import DiskEvalCache, ForkWorkerPool, fast_temp_dir
+from swarm_diversity.fork_eval import ForkWorkerPool, fast_temp_dir
 from swarm_diversity.swarm import (
     SINGLE_THREAD_BLAS_ENV,
     candidate_env,
-    eval_unique_async,
     extract_ast_features,
     parse_swarm_metadata,
     run_subprocess_pgrp,
@@ -41,7 +40,6 @@ from swarm_diversity.swarm import (
 
 CYTHON_SO_CACHE_DIR = Path("/tmp/bmk_cache/cython_so_cache")
 _AT_POOL = ForkWorkerPool(max_total_servers=16)
-_AT_CACHE = DiskEvalCache("algotune")
 _CYTHON_COMPILE_SEM = threading.Semaphore(max(1, min(2, os.cpu_count() or 2)))
 _TIMING_PROTOCOL = "fresh_v2"
 _RE_CY = re.compile(r"```(?:cython|pyx)\s*\n(.*?)```", flags=re.S | re.I)
@@ -69,6 +67,14 @@ def _install_shim() -> None:
     spec.loader.exec_module(mod)
 
 
+@lru_cache(maxsize=128)
+def _task_text(task_name: str) -> tuple[str, str]:
+    folder = ALGOTUNE_TASKS_DIR / task_name
+    desc = folder / "description.txt"
+    return (desc.read_text(encoding="utf-8") if desc.exists() else "",
+            (folder / f"{task_name}.py").read_text(encoding="utf-8"))
+
+
 def load_algotune_task(task_name: str) -> tuple[Any, str, str]:
     _install_shim()
     base_mod = sys.modules["AlgoTuneTasks.base"]
@@ -85,8 +91,7 @@ def load_algotune_task(task_name: str) -> tuple[Any, str, str]:
         obj for _, obj in inspect.getmembers(sys.modules[mname], inspect.isclass)
         if issubclass(obj, base_mod.Task) and obj is not base_mod.Task
     )
-    desc = (tdir / "description.txt").read_text(encoding="utf-8") if (tdir / "description.txt").exists() else ""
-    return cls(), desc, py_f.read_text(encoding="utf-8")
+    return cls(), *_task_text(task_name)
 
 
 def _strip_generator(src: str) -> str:
@@ -241,7 +246,7 @@ def precompile_cython(cython_code: str, timeout_s: float = 90.0) -> tuple[bool, 
         return True, cached, ""
     if err_cached.is_file():
         return False, None, err_cached.read_text(encoding="utf-8")
-    with cached.with_suffix(".lock").open("a") as lock, _CYTHON_COMPILE_SEM:
+    with cached.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if cached.exists() and cached.stat().st_size > 1024:
             return True, cached, ""
@@ -256,13 +261,16 @@ def precompile_cython(cython_code: str, timeout_s: float = 90.0) -> tuple[bool, 
                 f"setup(ext_modules=cythonize([Extension('_fast_ext', ['_fast_ext.pyx'], include_dirs=[np.get_include()], extra_compile_args={args!r}, language={language!r})], compiler_directives={{'language_level': '3'}}))\n",
                 encoding="utf-8",
             )
-            timeout, rc, out, err = run_subprocess_pgrp(
-                [sys.executable, "setup.py", "build_ext", "--inplace"], cwd=td, timeout=timeout_s, env=candidate_env(),
-            )
+            with _CYTHON_COMPILE_SEM:
+                timeout, rc, out, err = run_subprocess_pgrp(
+                    [sys.executable, "setup.py", "build_ext", "--inplace"], cwd=td, timeout=timeout_s, env=candidate_env(),
+                )
             if timeout:
                 return False, None, f"Cython compilation timed out (>{timeout_s:.0f}s)"
             if rc:
                 msg = (err or out)[-1200:]
+                if rc < 0 or "Killed" in msg or "No space left" in msg:
+                    return False, None, msg
                 try:
                     tmp_e = td / "_err.tmp"
                     tmp_e.write_text(msg, encoding="utf-8")
@@ -356,13 +364,11 @@ def init_server(args):
         data = pickle.load(f)
     if data["task_name"] != args["task_name"] or data["split"] != args["split"] or len(data["problems"]) != args["count"]:
         raise ValueError("Mismatched AlgoTune split cache")
-    # Pre-serialize defensive copy blobs once in the warm parent so forked children
-    # reconstruct clean inputs via C pickle.loads (6x+ faster than copy.deepcopy).
-    try:
-        data["_warmup_blob"] = pickle.dumps(data["warmup"][1], protocol=pickle.HIGHEST_PROTOCOL)
-        data["_blobs"] = [pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL) for _, p in data["problems"]]
-    except Exception:
-        pass
+    # The warm server only needs one representation of each problem. Each
+    # child materializes separate candidate and verifier inputs outside timing.
+    data["_warmup_blob"] = pickle.dumps(data.pop("warmup")[1], protocol=pickle.HIGHEST_PROTOCOL)
+    data["_blobs"] = [pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL) for _, p in data["problems"]]
+    data["problems"] = [(seed, None) for seed, _ in data["problems"]]
     return {"task": task, "data": data, "count": args["count"], "EvalResult": EvalResult, "_evaluate_split": _evaluate_split}
 
 def handle_request(pl, ctx):
@@ -404,20 +410,15 @@ def evaluate_solver(
         ok, so, cerr = precompile_cython(cython_code)
         if not ok:
             return EvalResult(False, 0.0, 1.0, 0, 0, 0.0, 0.0, compile_ok=False, error_type="cython_compile_error", error_msg=cerr)
-    so_tag = so.name if (so is not None and so.exists()) else ""
-    ckey = f"{_TIMING_PROTOCOL}:{scp.resolve()}:{core_id}:{so_tag}:{solver_code}\0{cython_code}"
-    if (cached := _AT_CACHE.get(ckey)) is not None:
-        return EvalResult(**cached)
-
-    tmp_base = fast_temp_dir("swarm_at")
+    # Reuse prepared inputs and binaries, never a prior launch's measured time.
+    stat = scp.stat()
+    # A shared object must be loadable even where /dev/shm is mounted noexec.
+    tmp_base = fast_temp_dir("swarm_at") if so is None else None
     td = Path(tempfile.mkdtemp(prefix=f"at_{task_name}_", dir=tmp_base))
     try:
         wd = td / "work"; wd.mkdir()
         if so is not None and so.exists():
-            try:
-                os.symlink(so.resolve(), wd / "_fast_ext.so")
-            except OSError:
-                shutil.copy2(so, wd / "_fast_ext.so")
+            shutil.copy2(so, wd / "_fast_ext.so")
         src_dir = str(Path(__file__).resolve().parents[2])
         if ForkWorkerPool.enabled():
             init_args = {
@@ -426,17 +427,14 @@ def evaluate_solver(
             }
             t0 = time.perf_counter()
             resp = _AT_POOL.evaluate(
-                ("algotune", task_name, str(scp.resolve()), split, core_id),
+                ("algotune", task_name, str(scp), split, core_id, stat.st_ino, stat.st_ctime_ns),
                 _AT_ENGINE, init_args, {"workdir": str(wd), "solver_code": solver_code}, timeout=timeout_s,
             )
             if resp.get("timeout"):
                 return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, True, "timeout", f"Timeout >{timeout_s:.0f}s", eval_wall_s=time.perf_counter() - t0)
             if not resp.get("ok"):
                 return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, False, "subprocess_crash", str(resp.get("error", "crash"))[-1200:], eval_wall_s=time.perf_counter() - t0)
-            res_dict = resp["result"]
-            if res_dict.get("error_type") not in ("timeout", "subprocess_crash"):
-                _AT_CACHE.put(ckey, res_dict)
-            return EvalResult(**res_dict)
+            return EvalResult(**resp["result"])
 
         wp, pp, rp = td / "w.py", td / "p.json", td / "r.json"
         wp.write_text(_WORKER, encoding="utf-8")
@@ -449,10 +447,7 @@ def evaluate_solver(
         if to:
             return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, True, "timeout", f"Timeout >{timeout_s:.0f}s", eval_wall_s=time.perf_counter() - t0)
         if not rc and rp.exists():
-            res_dict = json.loads(rp.read_text(encoding="utf-8"))
-            if res_dict.get("error_type") not in ("timeout", "subprocess_crash"):
-                _AT_CACHE.put(ckey, res_dict)
-            return EvalResult(**res_dict)
+            return EvalResult(**json.loads(rp.read_text(encoding="utf-8")))
         return EvalResult(False, 0.0, 1.0, 0, count, 0.0, 0.0, False, "subprocess_crash", (err or out or f"rc={rc}")[-1200:], eval_wall_s=time.perf_counter() - t0)
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -461,7 +456,7 @@ def evaluate_solver(
 def extract_python_and_cython(text: str) -> tuple[str, str]:
     if not text:
         return "", ""
-    cy = max(_RE_CY.findall(text), key=len).strip() if _RE_CY.findall(text) else ""
+    cy = max(_RE_CY.findall(text), key=len, default="").strip()
     pys = _RE_PY.findall(text)
     py = next((b.strip() for b in reversed(pys) if "class Solver" in b), max(pys, key=len).strip() if pys else "")
     return py, cy
@@ -486,7 +481,7 @@ class AlgoTuneAdapter:
         self.cache_dir = cache_dir or (RESULTS_DIR / "cache")
 
     def task_header(self) -> str:
-        _, desc, src = load_algotune_task(self.task_name)
+        desc, src = _task_text(self.task_name)
         return f"## AlgoTune Task: `{self.task_name}` ({self.spec.category})\n### Problem Description\n{desc.strip()[:2600]}\n\n### Reference Implementation (`solve`)\n```python\n{_strip_generator(src)[:4000]}\n```"
 
     def rank_key(self, step: dict[str, Any]) -> float:
@@ -505,6 +500,8 @@ class AlgoTuneAdapter:
             ev = self.dev_cache.get(ck)
             if ev is None:
                 ev = await asyncio.to_thread(evaluate_solver, self.task_name, py, "" if cy_so else cy, "dev", self.dev_repeats, self.cpu_core, 45.0, self.cache_dir, cy_so)
+                if ev.error_type in ("timeout", "subprocess_crash"):
+                    return ev
                 self.dev_cache[ck] = ev
                 self.dev_cache.move_to_end(ck)
                 if len(self.dev_cache) > 2048:

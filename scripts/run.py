@@ -10,8 +10,9 @@ import math
 import os
 import re
 import sys
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import ExitStack
+from itertools import zip_longest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -74,6 +75,12 @@ class Evaluators:
         self.prepared = {}
 
     async def adapter(self, bm, task):
+        key = bm, task
+        if key not in self.prepared:
+            self.prepared[key] = asyncio.create_task(self._prepare(bm, task))
+        return await self.prepared[key]
+
+    async def _prepare(self, bm, task):
         if bm == "alphaevolve":
             return AlphaEvolveAdapter(task, self.parallel)
         if bm == "adrs":
@@ -82,28 +89,42 @@ class Evaluators:
             await self.prepared[bm]
             return ADRSAdapter(task, self.parallel)
         if bm == "alebench":
-            if task not in self.prepared:
-                self.prepared[task] = asyncio.create_task(asyncio.to_thread(load_ale_problem, task))
-            return ALEBenchAdapter(await self.prepared[task], self.parallel)
+            async with self.parallel:
+                problem = await asyncio.to_thread(load_ale_problem, task)
+            return ALEBenchAdapter(problem, self.parallel)
 
         index = list(TASKS_BY_NAME).index(task) % len(self.locks)
         core = self.offset + index
         lock = self.locks[index]
         async with lock:
-            if task not in self.prepared:
-                self.prepared[task] = await asyncio.to_thread(
-                    build_or_load_dataset_cache, TASKS_BY_NAME[task], core_id=core
-                )
+            await asyncio.to_thread(build_or_load_dataset_cache, TASKS_BY_NAME[task], core_id=core)
         return AlgoTuneAdapter(task, lock, self.dev_cache, cpu_core=core)
 
 
-async def run_all_plans(plans: list[Plan], client, evaluators, args, protocol):
-    """Run all pending jobs across all studies in one interleaved LPT work pool.
+def ordered_jobs(plans: list[Plan]) -> list[tuple[Plan, str, str]]:
+    """Alternate families instead of dispatching an entire single-model arm at once."""
+    queues = []
+    for p in plans:
+        # Each task's different treatments can reuse the prepared evaluator. Cycle
+        # through rosters before starting more treatments of the same roster.
+        repeats = Counter()
+        priority = {}
+        for i, cid in enumerate(p.study.conditions):
+            condition = CONDITIONS_BY_ID[cid]
+            roster = tuple(sorted(condition.roster))
+            priority[cid] = (-condition.rounds * condition.swarm_size, repeats[roster], i)
+            repeats[roster] += 1
+        grouped = defaultdict(list)
+        for task, cid in p.pending:
+            grouped[task].append(cid)
+        queues.append([[(p, task, cid) for cid in sorted(grouped[task], key=priority.get)]
+                       for task in sorted(grouped)])
+    # Interleave by task across studies. The client still gates every POST.
+    return [job for row in zip_longest(*queues) for group in row if group for job in group]
 
-    Eliminates per-study straggler drain tails, overlaps heterogeneous benchmarks
-    (fast local evals with heavy C++/AlgoTune evals), and pre-warms task datasets
-    in parallel before dispatching LLM turns.
-    """
+
+async def run_all_plans(plans: list[Plan], client, evaluators, args, protocol):
+    """Run pending work across studies with one shared worker and API budget."""
     active_plans = [p for p in plans if p.pending]
     if not active_plans:
         return
@@ -119,22 +140,7 @@ async def run_all_plans(plans: list[Plan], client, evaluators, args, protocol):
     if prewarm_pairs:
         await asyncio.gather(*(evaluators.adapter(bm, t) for bm, t in prewarm_pairs))
 
-    # Interleave across studies and conditions, scheduling deepest runs first (LPT).
-    per_plan_queues = []
-    for p in active_plans:
-        cond_idx = {c: i for i, c in enumerate(p.study.conditions)}
-        ordered = sorted(
-            p.pending,
-            key=lambda tc: (-CONDITIONS_BY_ID[tc[1]].rounds * CONDITIONS_BY_ID[tc[1]].swarm_size, cond_idx[tc[1]], tc[0]),
-        )
-        per_plan_queues.append([(p, t, c) for t, c in ordered])
-    interleaved: list[tuple[Plan, str, str]] = []
-    max_len = max(len(q) for q in per_plan_queues)
-    for i in range(max_len):
-        for q in per_plan_queues:
-            if i < len(q):
-                interleaved.append(q[i])
-
+    interleaved = ordered_jobs(active_plans)
     total_pending = len(interleaved)
     jobs = iter(interleaved)
     min_width = min(CONDITIONS_BY_ID[c].swarm_size for _, _, c in interleaved)

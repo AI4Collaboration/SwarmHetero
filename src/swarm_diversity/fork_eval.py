@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -57,17 +58,17 @@ class DiskEvalCache:
         if os.environ.get("SWARM_DISABLE_DISK_CACHE") == "1":
             return None
         p = self._path(key)
-        if not p.is_file():
-            return None
         try:
-            return json.loads(p.read_bytes())
-        except Exception:
+            value = json.loads(p.read_bytes())
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError):
             return None
 
     def put(self, key: str, value: dict[str, Any]) -> None:
         if os.environ.get("SWARM_DISABLE_DISK_CACHE") == "1":
             return
         p = self._path(key)
+        tmp = None
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode="wb", dir=p.parent, delete=False) as tf:
@@ -75,10 +76,8 @@ class DiskEvalCache:
                 tf.write(json.dumps(value, separators=(",", ":")).encode("utf-8"))
             os.replace(tmp, p)
         except OSError:
-            try:
+            if tmp is not None:
                 tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
 
 
 _SERVER_BOOT = r'''
@@ -193,10 +192,8 @@ while True:
             _write_all(res_w, raw)
         except Exception:
             pass
-        try:
-            os.close(res_w)
-        except Exception:
-            pass
+        # Let exit close the pipe. A separate close wakes the parent before
+        # the child exits and forces a timed wait on every evaluation.
         os._exit(0)
 
     os.close(res_w)
@@ -221,21 +218,13 @@ while True:
         _write_msg(rep_fd, {"ok": False, "timeout": True, "error": f"Timeout (>{timeout:.0f}s)"})
         continue
 
-    status = 0
-    reaped = False
-    end_wait = time.monotonic() + 1.0
-    while time.monotonic() < end_wait:
-        try:
-            wp, status = os.waitpid(pid, os.WNOHANG)
-            if wp == pid:
-                reaped = True
-                break
-        except ChildProcessError:
-            reaped = True
-            break
-        time.sleep(0.0001)
-    if not reaped:
-        status = _kill_reap(pid)
+    # EOF normally means the child is exiting. Clean up any descendants
+    # still in its session before the PID can be recycled.
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    _, status = os.waitpid(pid, 0)
 
     raw_bytes = b"".join(buf)
     if not raw_bytes:
@@ -340,18 +329,18 @@ class _ForkServer:
             pass
 
 
-_ALL_POOLS: list["ForkWorkerPool"] = []
+_ALL_POOLS: weakref.WeakSet = weakref.WeakSet()
 
 
 class ForkWorkerPool:
     """Thread-safe pool of warm single-threaded fork-servers keyed by `(worker_key)`."""
 
     def __init__(self, max_total_servers: int = 24) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._idle: OrderedDict[tuple[Any, ...], list[_ForkServer]] = OrderedDict()
         self._total = 0
-        self._max_total = max(2, int(max_total_servers))
-        _ALL_POOLS.append(self)
+        self._max_total = max(1, int(max_total_servers))
+        _ALL_POOLS.add(self)
 
     @staticmethod
     def enabled() -> bool:
@@ -369,6 +358,9 @@ class ForkWorkerPool:
 
     def _acquire(self, key: tuple[Any, ...], init_code: str, init_args: dict[str, Any]) -> _ForkServer:
         with self._lock:
+            # Count servers still booting or evaluating, not only idle ones.
+            while self._total >= self._max_total and not self._idle:
+                self._lock.wait()
             servers = self._idle.get(key)
             while servers:
                 srv = servers.pop()
@@ -389,6 +381,7 @@ class ForkWorkerPool:
         except Exception:
             with self._lock:
                 self._total -= 1
+                self._lock.notify()
             raise
 
     def _release(self, key: tuple[Any, ...], srv: _ForkServer, healthy: bool) -> None:
@@ -396,10 +389,12 @@ class ForkWorkerPool:
             srv.close()
             with self._lock:
                 self._total -= 1
+                self._lock.notify()
             return
         with self._lock:
             self._idle.setdefault(key, []).append(srv)
             self._idle.move_to_end(key)
+            self._lock.notify()
 
     def evaluate(
         self,
@@ -430,8 +425,9 @@ class ForkWorkerPool:
             for servers in self._idle.values():
                 for srv in servers:
                     srv.close()
+                self._total -= len(servers)
             self._idle.clear()
-            self._total = 0
+            self._lock.notify_all()
 
 
 def shutdown_all_pools() -> None:

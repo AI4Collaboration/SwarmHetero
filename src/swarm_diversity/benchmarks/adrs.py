@@ -131,7 +131,7 @@ class ADRSEvalResult:
 
 
 _ADRS_ENGINE = r'''
-import bisect, contextlib, io, json, math, os, shutil, sys, tempfile, time, warnings
+import contextlib, io, json, math, os, shutil, sys, tempfile, time, warnings
 from pathlib import Path
 import numpy as np
 warnings.filterwarnings("ignore")
@@ -141,34 +141,21 @@ def _shm_base():
     return str(p) if (p.is_dir() and os.access(p, os.W_OK | os.X_OK)) else None
 
 def _exact_prefix_hit_pct(df):
-    # Mathematically identical to sequential character-Trie LCP:
-    # max_{j<i} LCP(s_i, s_j) is attained by the lexicographic predecessor or successor in seen.
-    rows = ["".join(r) for r in df.to_numpy()]
-    seen = []
+    # Each nonempty prefix contributes exactly frequency - 1 hits in any
+    # insertion order. Its occurrences form one contiguous sorted interval,
+    # so summing adjacent LCPs counts exactly those hits, even for duplicates.
+    rows = sorted(map("".join, df.to_numpy().tolist()))
+    tot_len = sum(map(len, rows))
     tot_hit = 0
-    tot_len = 0
-    for s in rows:
-        slen = len(s)
-        tot_len += slen
-        pos = bisect.bisect_left(seen, s)
-        best = 0
-        if pos > 0:
-            p = seen[pos - 1]
-            lim = slen if slen < len(p) else len(p)
-            i = 0
-            while i < lim and s[i] == p[i]:
-                i += 1
-            best = i
-        if pos < len(seen):
-            q = seen[pos]
-            lim = slen if slen < len(q) else len(q)
-            if lim > best and s[:best] == q[:best]:
-                i = best
-                while i < lim and s[i] == q[i]:
-                    i += 1
-                best = i
-        tot_hit += best
-        seen.insert(pos, s)
+    for a, b in zip(rows, rows[1:]):
+        if a == b:
+            tot_hit += len(a)
+            continue
+        lim = min(len(a), len(b))
+        i = 0
+        while i < lim and a[i] == b[i]:
+            i += 1
+        tot_hit += i
     return 100.0 * tot_hit / tot_len if tot_len > 0 else 0.0
 
 def init_server(args):
@@ -213,7 +200,7 @@ def init_server(args):
             for fnm in fs:
                 raw = pd.read_csv(sd / "datasets" / fnm).head(2000).fillna("").astype(str)
                 cols = sorted(raw.columns.tolist())
-                ref_rows = sorted(tuple(r) for r in raw[cols].to_numpy())
+                ref_rows = sorted(raw[cols].to_numpy().tolist())
                 out.append((fnm, raw, cols, ref_rows))
             return out
         ctx["dev"] = _lt(["movies.csv", "beer.csv"])
@@ -292,7 +279,7 @@ def handle_request(pl, ctx):
                     if not isinstance(out, pd.DataFrame) or len(out) != len(raw) or sorted(out.columns.tolist()) != cols:
                         raise ValueError(f"Invalid DF on {fnm}")
                     os_ = out.fillna("").astype(str)
-                    if sorted(tuple(r) for r in os_[cols].to_numpy()) != ref_rows:
+                    if sorted(os_[cols].to_numpy().tolist()) != ref_rows:
                         raise ValueError(f"Row multiset mismatch on {fnm}")
                     hit = _exact_prefix_hit_pct(os_)
                     scs.append(0.95 * float(hit) + 0.05 * (100.0 / (1.0 + dt)))
@@ -332,8 +319,10 @@ def evaluate_adrs(task_name: str, code: str, eval_sealed: bool = False, timeout_
         ast.parse(code)
     except SyntaxError as exc:
         return ADRSEvalResult(False, 0.0, error=f"SyntaxError: {exc}")
-    ckey = f"v2:{task_name}:{int(eval_sealed)}:{code}"
-    if (cached := _ADRS_CACHE.get(ckey)) is not None:
+    # SQL scores include the candidate's runtime. Re-measure it on each launch.
+    cacheable = task_name != "adrs_llm_sql"
+    ckey = f"v3:{ADRS_CACHE}:{task_name}:{timeout_s}:{int(eval_sealed)}:{code}"
+    if cacheable and (cached := _ADRS_CACHE.get(ckey)) is not None:
         return ADRSEvalResult(bool(cached.get("valid")), float(cached.get("dev_score", 0.0)),
                               float(cached.get("test_score", 0.0)), float(cached.get("dev_elapsed_s", 0.0)),
                               str(cached.get("error", "")))
@@ -365,7 +354,8 @@ def evaluate_adrs(task_name: str, code: str, eval_sealed: bool = False, timeout_
             d = json.loads(out.strip().splitlines()[-1])
         except Exception as exc:
             return ADRSEvalResult(False, 0.0, error=f"JSON parse error: {exc}")
-    _ADRS_CACHE.put(ckey, d)
+    if cacheable and d.get("valid"):
+        _ADRS_CACHE.put(ckey, d)
     return ADRSEvalResult(bool(d.get("valid")), float(d.get("dev_score", 0.0)), float(d.get("test_score", 0.0)),
                           float(d.get("dev_elapsed_s", 0.0)), str(d.get("error", "")))
 

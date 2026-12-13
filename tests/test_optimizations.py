@@ -31,10 +31,12 @@ from swarm_diversity.plan import Study, plan
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
     _cosine_bag,
+    _near_duplicate,
     compact_board,
     compute_emergent_swarm_metrics,
     effective_channel_count,
     extract_ast_features,
+    extract_cpp_features,
     run_swarm,
 )
 
@@ -148,6 +150,24 @@ def handle_request(pl, ctx):
 
 
 class ExactEquivalenceTests(unittest.TestCase):
+    def test_single_pass_boundaries_caps_and_bigrams(self):
+        features = extract_cpp_features("Queue priority_queue myqueue πqueue " + "for " * 500)
+        self.assertEqual(features["KW:queue"], 1)
+        self.assertEqual(features["KW:priority_queue"], 1)
+        self.assertEqual(features["KW:for"], 20)
+        self.assertEqual(sum(v for k, v in features.items() if k.startswith("BG:")), 399)
+        cy = extract_ast_features("", "cdef double*vector; cpdef double* x; cdef_")
+        self.assertEqual(cy["CYKW:double*"], 2)
+        self.assertEqual(cy["CYKW:vector"], 2)
+        self.assertEqual(cy["CYKW:cdef"], 2)
+
+    def test_jaccard_cutoff_including_empty_and_equal_sets(self):
+        a = frozenset(map(str, range(25)))
+        self.assertTrue(_near_duplicate(frozenset(), frozenset()))
+        self.assertTrue(_near_duplicate(a, frozenset(map(str, range(23)))))
+        self.assertFalse(_near_duplicate(a, frozenset(map(str, range(22)))))
+        self.assertFalse(_near_duplicate(a, frozenset(map(str, range(2, 27)))))
+
     def test_ale_relative_results_exact_all_modes(self):
         rng = np.random.default_rng(123)
         for rtype in ("max", "min", "rank_max", "rank_min"):
@@ -203,7 +223,7 @@ class ExactEquivalenceTests(unittest.TestCase):
             r_sd = evaluate_alphaevolve("ae_sums_and_differences", "def construct(max_val=120, seed=0): return [0, 1, 3, 7]\n")
             self.assertTrue(r_sd.valid)
 
-    def test_adrs_llm_sql_bisect_lcp_matches_trie(self):
+    def test_adrs_llm_sql_sorted_lcp_matches_trie(self):
         from swarm_diversity.benchmarks.adrs import _ADRS_ENGINE
         ns: dict = {}
         exec(_ADRS_ENGINE, ns)
@@ -238,6 +258,8 @@ class ExactEquivalenceTests(unittest.TestCase):
                 cur = cur.ch.setdefault(c, _Node())
         expected_pct = 100.0 * tot_hit / tot_len
         self.assertAlmostEqual(fast_fn(df), expected_pct, places=12)
+        self.assertAlmostEqual(fast_fn(df.iloc[::-1]), expected_pct, places=12)
+        self.assertEqual(fast_fn(pd.DataFrame([["长"], ["长"], ["长行"], [""]])), 50.0)
 
     def test_ast_and_emergent_metrics_exact_match(self):
         codes = [
@@ -270,31 +292,30 @@ class ExactEquivalenceTests(unittest.TestCase):
 class PipelineAndCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_pipelined_eval_overlaps_with_slow_peer_and_dedups(self):
         cond = replace(CONDITIONS_BY_ID["V3_N3_K3_DKG"], rounds=1)
-        delays = {"deepseek": 0.01, "glm": 0.01, "kimi": 0.14}
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
         eval_calls = []
 
         class _Client:
             async def complete(self, m, s, u, temperature=0.4):
-                await asyncio.sleep(delays[m])
+                if m == "kimi":
+                    # Waiting for all model responses before evaluating deadlocks here.
+                    await asyncio.wait_for(started.wait(), 2)
                 # DeepSeek and GLM emit identical code to verify in-flight dedup.
                 code = "x = 'shared'" if m in ("deepseek", "glm") else "x = 'kimi'"
-                return LLMResponse(m, m, f"```python\n{code}\n```", "", "stop", 100, 20, 0, 0.001, delays[m], "mock", cached_tokens=60)
+                return LLMResponse(m, m, f"```python\n{code}\n```", "", "stop", 100, 20, 0, 0.001, 0, "mock", cached_tokens=60)
 
         def slow_eval(tn, code, sealed):
             if not sealed:
                 eval_calls.append(code)
-                time.sleep(0.08)
+                loop.call_soon_threadsafe(started.set)
             return True, 2.0, 2.0, 0.08, ""
 
         ad = OpenEndedAdapter("syn", "t", "d", "h", "sys", "x", slow_eval)
-        t0 = time.perf_counter()
         rec = await run_swarm(_Client(), cond, ad, compact=True)
-        elapsed = time.perf_counter() - t0
-        # Serialized would be ~0.14 + 0.08 = 0.22s; pipelined runs shared eval during kimi's 0.14s.
         self.assertEqual(len(eval_calls), 2)
         self.assertEqual([s["agent_idx"] for s in rec["steps"]], [0, 1, 2])
         self.assertEqual(rec["steps"][0]["cached_tokens"], 60)
-        self.assertLess(elapsed, 0.30)
 
     async def test_client_tracks_cached_tokens_stats(self):
         def handler(request):

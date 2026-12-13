@@ -17,6 +17,7 @@ import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, IO, Protocol, Sequence
 
@@ -152,8 +153,15 @@ _RE_PY_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", flags=re.S | re.I)
 _RE_AGENT_MENTION = re.compile(r"\bagent\s*#?\s*(\d+)\b", flags=re.I)
 _RE_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _RE_WORD = re.compile(r"[a-z][a-z0-9_]{1,}")
-_CY_KW_RES = [(kw, re.compile(rf"\b{re.escape(kw)}\b")) for kw in ("cdef", "cpdef", "nogil", "libcpp", "vector", "unordered_map", "int64_t", "uint64_t", "double*", "malloc", "memcpy", "prange")]
-_CPP_KW_RES = [(kw, re.compile(rf"\b{re.escape(kw)}\b")) for kw in ("for", "while", "if", "struct", "class", "template", "vector", "array", "priority_queue", "queue", "deque", "set", "unordered_set", "map", "unordered_map", "bitset", "sort", "mt19937", "xorshift", "exp", "log", "chrono", "dp", "beam", "anneal", "bfs", "dfs", "dijkstra", "flow", "greedy", "swap", "flush")]
+_CY_KEYWORDS = ("cdef", "cpdef", "nogil", "libcpp", "vector", "unordered_map",
+                "int64_t", "uint64_t", "double*", "malloc", "memcpy", "prange")
+_CPP_KEYWORDS = ("for", "while", "if", "struct", "class", "template", "vector", "array", "priority_queue",
+                 "queue", "deque", "set", "unordered_set", "map", "unordered_map", "bitset", "sort",
+                 "mt19937", "xorshift", "exp", "log", "chrono", "dp", "beam", "anneal", "bfs", "dfs",
+                 "dijkstra", "flow", "greedy", "swap", "flush")
+_RE_CY_KW = re.compile(r"\b(?:" + "|".join(map(re.escape, _CY_KEYWORDS)) + r")\b")
+_RE_CPP_KW = re.compile(r"\b(?:" + "|".join(_CPP_KEYWORDS) + r")\b")
+_RE_CPP_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _STOP = frozenset({"the", "and", "for", "with", "that", "this", "from", "will", "into", "using", "use", "code", "solver", "solve", "problem", "python"})
 
 
@@ -233,10 +241,10 @@ def _extract_ast_cached(code: str, cython_code: str) -> dict[str, int]:
                 feats[k] = feats.get(k, 0) + 1
     if cython_code.strip():
         feats["CYTHON:USED"] = feats.get("CYTHON:USED", 0) + 5
-        for kw, pat in _CY_KW_RES:
-            if c := len(pat.findall(cython_code)):
-                k = f"CYKW:{kw}"
-                feats[k] = feats.get(k, 0) + c * 2
+        counts = Counter(_RE_CY_KW.findall(cython_code))
+        for kw in _CY_KEYWORDS:
+            if kw in counts:
+                feats[f"CYKW:{kw}"] = counts[kw] * 2
     return feats
 
 
@@ -249,11 +257,12 @@ def _extract_cpp_cached(code: str) -> dict[str, int]:
     feats: dict[str, int] = {}
     if not code.strip():
         return feats
-    low = code.lower()
-    for kw, pat in _CPP_KW_RES:
-        if c := len(pat.findall(low)):
-            feats[f"KW:{kw}"] = min(c, 20)
-    toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", code)[:400]
+    # Scan once, but preserve feature order for the floating-point Gram matrices.
+    counts = Counter(_RE_CPP_KW.findall(code.lower()))
+    for kw in _CPP_KEYWORDS:
+        if kw in counts:
+            feats[f"KW:{kw}"] = min(counts[kw], 20)
+    toks = [m[0] for m in islice(_RE_CPP_IDENT.finditer(code), 400)]
     for a, b in zip(toks, toks[1:]):
         k = f"BG:{a}->{b}"
         feats[k] = feats.get(k, 0) + 1
@@ -296,7 +305,7 @@ def effective_channel_count(feature_bags: Sequence[Counter[str] | dict[str, int]
             row[ci] = (lut[v] if 0 <= v < lut_len else (1.0 + math.log(max(v, 1)))) * idf[ci]
     norms = np.linalg.norm(M, axis=1)
     good = norms > 1e-12
-    M[good] /= norms[good, None]
+    M /= np.where(good, norms, 1.0)[:, None]
     if not np.all(good):
         M[~good, 0] = 1.0
     G = M @ M.T
@@ -342,8 +351,21 @@ def parse_swarm_metadata(text: str, has_code: bool) -> ParsedSwarmOutput:
     return ParsedSwarmOutput(note, "code" if has_code else "chat_only", pars, ", ".join(f"Agent {i}" for i in pars))
 
 
-def _line_set(e: dict[str, Any]) -> set[str]:
-    return {ln.strip() for ln in ((e.get("code") or "") + "\n" + (e.get("cython_code") or "")).splitlines() if ln.strip() and not ln.strip().startswith(("#", "//"))}
+@lru_cache(maxsize=256)
+def _solution_lines(code: str, cython: str) -> frozenset[str]:
+    return frozenset(line for raw in (code + "\n" + cython).splitlines()
+                     if (line := raw.strip()) and not line.startswith(("#", "//")))
+
+
+def _near_duplicate(a: frozenset[str], b: frozenset[str]) -> bool:
+    # Jaccard >= 0.92, without materializing a union. The size ratio
+    # bounds similarity even if every line in the smaller set matches.
+    if a is b:
+        return True
+    if min(len(a), len(b)) * 25 < max(len(a), len(b)) * 23:
+        return False
+    shared = len(a & b)
+    return shared * 25 >= (len(a) + len(b) - shared) * 23
 
 
 def render_blackboard(
@@ -374,15 +396,15 @@ def render_blackboard(
                 ranked.append(lv)
 
         parts.append("\n--- Verified Code in Room ---")
-        shown_sets: list[tuple[int, set[str]]] = []
+        shown_sets: list[tuple[int, frozenset[str]]] = []
         full_n = 0
         for ri, e in enumerate(ranked, 1):
             who = f"Agent {e['agent_idx']}" + (" (you)" if e["agent_idx"] == agent_idx else "")
             extra = f" | {e['summary_line']}" if e.get("summary_line") else ""
             tag = " [latest]" if (len(best_by_a) == 1 and ri == 2) else ""
             hdr = f"#{ri}{tag} [Round {e['round_idx']} | {who} | verified_dev={e[score_key]:.5g}{extra}]"
-            ls = _line_set(e)
-            dup = next((j for j, prev in shown_sets if (len(ls & prev) / len(ls | prev) if (ls or prev) else 1.0) >= 0.92), None)
+            ls = _solution_lines(e["code"], e.get("cython_code") or "")
+            dup = next((j for j, prev in shown_sets if _near_duplicate(ls, prev)), None)
             if dup is not None:
                 parts.append(f"{hdr} — [near-identical architecture to #{dup}; omitted to save context]")
                 continue
@@ -466,8 +488,7 @@ def _pairwise_raw_cosine(bags: Sequence[dict[str, int] | Counter[str]]) -> np.nd
             row[idx_get(k)] = v
     norms = np.linalg.norm(M, axis=1)
     good = norms > 1e-12
-    M[good] /= norms[good, None]
-    M[~good] = 0.0
+    M /= np.where(good, norms, 1.0)[:, None]
     return M @ M.T
 
 

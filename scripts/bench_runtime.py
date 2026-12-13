@@ -2,6 +2,7 @@
 """Offline performance checks. Never execute archived code or contact a model."""
 
 import argparse
+import asyncio
 import gzip
 import hashlib
 import json
@@ -90,16 +91,64 @@ int main() {
                     compile_median_ms=statistics.median(times), total_with_setup_ms=setup + sum(times))
 
 
+def metrics():
+    from swarm_diversity.config import RESULTS_DIR
+    from swarm_diversity.swarm import compute_emergent_swarm_metrics, extract_cpp_features, iter_jsonl_records
+
+    runs = list(iter_jsonl_records(RESULTS_DIR / "v3_iso_ale_n3r16" / "runs.jsonl.gz"))
+
+    def measure():
+        out = []
+        for run in runs:
+            best = next((s for s in run["steps"] if s["agent_idx"] == run["best_agent_idx"]
+                         and s["round_idx"] == run["best_round_idx"]), None)
+            out.append(compute_emergent_swarm_metrics(run["roster"], run["steps"], extract_cpp_features,
+                                                       "pub_has_ac", best))
+        return out
+
+    ms, values = elapsed(measure)
+    return dict(runs=len(values), cold_ms=ms,
+                metrics_sha256=hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest())
+
+
+async def stream():
+    import httpx
+    from swarm_diversity.client import OpenRouterClient
+
+    def event(obj):
+        return ("data: " + json.dumps(obj) + "\n\n").encode()
+
+    n = 32768
+    data = event({"id": "example", "model": "test", "provider": "fake", "choices": [
+        {"index": 0, "delta": {"reasoning_content": "the"}, "finish_reason": None}]}) * n
+    data += event({"choices": [{"delta": {"content": "end"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 100, "completion_tokens": n + 1}}) + b"data: [DONE]\n\n"
+    client = OpenRouterClient(base_url="http://localhost", api_key="EMPTY", keep_reasoning=False)
+    await client.aclose()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=data))
+    times = []
+    async with httpx.AsyncClient(transport=transport) as client._client:
+        for _ in range(6):
+            started = time.perf_counter()
+            response = await client._send_once({}, True, started)
+            times.append((time.perf_counter() - started) * 1000)
+            assert response[3:6] == ("end", "", "stop")
+    return dict(reasoning_events=n, median_ms=statistics.median(times))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=ROOT, help="Local checkout to measure")
     parser.add_argument("--cpp", type=int, default=0, help="Also compile this many distinct small C++ programs")
+    parser.add_argument("--metrics", action="store_true", help="Recompute ALE 3x16 code and note metrics")
     args = parser.parse_args()
     sys.path.insert(0, str(args.source_root.resolve() / "src"))
     with tempfile.TemporaryDirectory() as cache, patch.dict(os.environ, {
         "SWARM_PLAN_CACHE": cache, "SWARM_ANALYSIS_CACHE": cache, "SWARM_DISABLE_DISK_CACHE": "0",
     }):
-        output = {"archives": archives()}
+        output = {"archives": archives(), "mock_stream": asyncio.run(stream())}
+        if args.metrics:
+            output["metrics"] = metrics()
         if args.cpp > 0:
             output["cpp"] = cpp(args.cpp)
         print(json.dumps(output, indent=2))

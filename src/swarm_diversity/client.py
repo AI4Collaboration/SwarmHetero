@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import msgspec
 
 from swarm_diversity.config import DEFAULT_KEY_FILE, MODELS, ModelSpec
 
@@ -38,7 +39,7 @@ class LLMResponse:
     error: str = ""
     reasoning_effort: str | None = None
     usage_estimated: bool = False
-    cached_tokens: int = 0
+    cached_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +55,19 @@ class FatalAuthError(RuntimeError):
 
 class RequestRejectedError(RuntimeError):
     """Do not retry unsupported model settings as if they were transport errors."""
+
+
+def _reported_cache_tokens(usage: dict[str, Any], prompt_tokens: int) -> int | None:
+    """Missing cache telemetry is not a measured miss. Ignore malformed optional fields."""
+    details = usage.get("prompt_tokens_details")
+    value = details.get("cached_tokens") if isinstance(details, dict) else None
+    if value is None:
+        value = usage.get("cached_tokens", usage.get("prompt_cache_hit_tokens"))
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) < 20:
+        value = int(value)
+    if type(value) is int and prompt_tokens > 0 and 0 <= value <= prompt_tokens:
+        return value
+    return None
 
 
 def resolve_chat_completions_url(base_url: str | None = None) -> str:
@@ -116,13 +130,19 @@ class _AdaptiveLimiter:
     async def acquire(self) -> None:
         async with self._cond:
             while self._in_flight >= self.current_limit:
-                await self._cond.wait()
+                try:
+                    await self._cond.wait()
+                except asyncio.CancelledError:
+                    # Pass on a wakeup if this waiter left before claiming its slot.
+                    self._cond.notify()
+                    raise
             self._in_flight += 1
 
     async def release(self) -> None:
         async with self._cond:
             self._in_flight = max(0, self._in_flight - 1)
-            self._cond.notify_all()
+            if self._in_flight < self.current_limit:
+                self._cond.notify()
 
     async def __aenter__(self):
         await self.acquire()
@@ -138,7 +158,7 @@ class _AdaptiveLimiter:
                 if self._ok_streak >= 4:
                     self._ok_streak = 0
                     self.current_limit = min(self.max_limit, self.current_limit + 1)
-                    self._cond.notify_all()
+                    self._cond.notify()
 
     async def on_rate_limit(self) -> None:
         async with self._cond:
@@ -175,6 +195,7 @@ class OpenRouterClient:
         self._in_progress = 0
         self._tokens = 0
         self._prompt_tokens = 0
+        self._cache_observed_tokens = 0
         self._cached_tokens = 0
         self._unknown_usage = 0
         self._abort: RuntimeError | None = None
@@ -224,10 +245,12 @@ class OpenRouterClient:
         return h
 
     def stats(self) -> dict[str, Any]:
-        hit_pct = round(100.0 * self._cached_tokens / self._prompt_tokens, 1) if self._prompt_tokens > 0 else 0.0
+        observed = self._cache_observed_tokens
+        hit_pct = round(100.0 * self._cached_tokens / observed, 1) if observed else None
         return {
             "attempts": self._attempts, "calls": self._total_calls, "usd": round(self._spent_usd, 6),
             "reported_tokens": self._tokens, "cached_tokens": self._cached_tokens, "cache_hit_pct": hit_pct,
+            "prompt_tokens": self._prompt_tokens, "cache_observed_tokens": observed,
             "unknown_usage": self._unknown_usage, "rl_429": self._rl_waits, "retries": self._err_retries,
             "active_limit": self._global_limiter.current_limit,
         }
@@ -291,17 +314,18 @@ class OpenRouterClient:
                 if resp.status_code != 200:
                     return resp.status_code, resp, (await resp.aread()).decode("utf-8", errors="ignore"), "", "", "", {}, ""
                 c_parts, r_parts, finish, provider, usage, serr = [], [], "", "", {}, ""
+                # _request enforces the whole-stream deadline via wait_for.
                 async for line in resp.aiter_lines():
-                    if time.perf_counter() - t0 > self._max_total_s:
-                        raise httpx.ReadTimeout(f"Exceeded max stream duration {self._max_total_s:.0f}s")
                     if not line.startswith("data:"):
                         continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        break
+                    raw = line[5:]
                     try:
-                        ch = json.loads(raw)
-                    except json.JSONDecodeError:
+                        ch = msgspec.json.decode(raw)
+                    except msgspec.DecodeError:
+                        if raw.strip() == "[DONE]":
+                            break
+                        continue
+                    if not isinstance(ch, dict):
                         continue
                     if ch.get("error"):
                         serr = str(ch["error"])[:240]
@@ -362,14 +386,16 @@ class OpenRouterClient:
             )
             status, _, body, _, _, _, usage, _ = result
             pt, ct = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
-            cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or usage.get("cached_tokens") or 0)
+            cached = _reported_cache_tokens(usage, pt)
             estimated = pt <= 0 or ct <= 0
             if 400 <= status < 500:
                 charge = 0.0
             elif not estimated:
                 self._tokens += pt + ct
                 self._prompt_tokens += pt
-                self._cached_tokens += min(cached, pt)
+                if cached is not None:
+                    self._cache_observed_tokens += pt
+                    self._cached_tokens += cached
                 charge = (pt * spec.input_usd_per_m + ct * spec.output_usd_per_m) / 1e6
             else:
                 self._unknown_usage += 1
@@ -462,7 +488,6 @@ class OpenRouterClient:
 
                 ptok, ctok = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
                 rtok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
-                cached_tok = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or usage.get("cached_tokens") or 0)
                 # Chat-only contributions are valid. Do not retry based on size,
                 # formatting or verifier outcome: it changes the sampling budget.
                 if not content.strip() and finish != "length":
@@ -477,7 +502,7 @@ class OpenRouterClient:
                 await mlim.on_success()
                 return LLMResponse(spec.short_id, model_id, content, reasoning, finish, ptok, ctok, rtok,
                                    usd, latency, provider, reasoning_effort=(rcfg or {}).get("effort"),
-                                   usage_estimated=estimated, cached_tokens=min(cached_tok, ptok))
+                                   usage_estimated=estimated, cached_tokens=_reported_cache_tokens(usage, ptok))
             except (asyncio.TimeoutError, httpx.TransportError, KeyError, ValueError) as exc:
                 last_err, err_n, self._err_retries = f"{type(exc).__name__}: {exc}", err_n + 1, self._err_retries + 1
                 if err_n >= max_err or (isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException))

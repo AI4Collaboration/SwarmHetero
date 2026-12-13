@@ -17,7 +17,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import run
 from swarm_diversity.client import (
-    BudgetExceededError, FatalAuthError, LLMResponse, OpenRouterClient, RequestRejectedError,
+    BudgetExceededError, FatalAuthError, LLMResponse, OpenRouterClient, RequestRejectedError, _AdaptiveLimiter,
 )
 from swarm_diversity.config import CONDITIONS_BY_ID
 from swarm_diversity.plan import Study, consolidate, plan, studies
@@ -183,6 +183,20 @@ class RuntimeTests(unittest.TestCase):
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_waiter_passes_on_capacity(self):
+        limiter = _AdaptiveLimiter(1)
+        await limiter.acquire()
+        first = asyncio.create_task(limiter.acquire())
+        second = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        await limiter.release()
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        await asyncio.wait_for(second, timeout=2)
+        await limiter.release()
+        self.assertEqual(limiter._in_flight, 0)
+
     async def setup_client(self, handler, **limits):
         client = OpenRouterClient(base_url="http://localhost", api_key="EMPTY", **limits)
         await client.aclose()
@@ -230,6 +244,27 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         client._disable_stream = False
         result = await client.complete("deepseek", "s", "u")
         self.assertEqual((result.content, result.reasoning, client.stats()["reported_tokens"]), ("note", "", 860))
+        self.assertIsNone(result.cached_tokens)
+        self.assertIsNone(client.stats()["cache_hit_pct"])
+
+    async def test_stream_usage_metadata_is_optional_and_never_buys_an_extra_reply(self):
+        details = iter([{"cached_tokens": "n/a"}, {"cached_tokens": 0}, {"prompt_cache_hit_tokens": 80}])
+
+        def handler(request):
+            first = {"choices": [{"delta": {"content": "结果", "reasoning": "why"}}]}
+            last = {"choices": [{"finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, **next(details)}}
+            text = f": keep-alive\ndata: nope\ndata: {json.dumps(first)}\ndata: {json.dumps(last)}\ndata: [DONE]\n"
+            return httpx.Response(200, text=text + 'data: {"error": "after done"}\n')
+
+        client = await self.setup_client(handler, max_calls=3)
+        client._disable_stream = False
+        for cached in (None, 0, 80):
+            reply = await client.complete("kimi", "sys", "usr")
+            self.assertEqual((reply.content, reply.reasoning, reply.cached_tokens), ("结果", "why", cached))
+        stats = client.stats()
+        self.assertEqual((stats["attempts"], stats["prompt_tokens"], stats["cache_observed_tokens"]), (3, 300, 200))
+        self.assertEqual(stats["cache_hit_pct"], 40.0)
 
     async def test_auth_and_decoding_rejections_stop(self):
         for status, exception in [(403, FatalAuthError), (400, RequestRejectedError)]:

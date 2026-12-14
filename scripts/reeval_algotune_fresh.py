@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import gzip
 import json
 import math
 import os
@@ -19,6 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from swarm_diversity.archive import iter_jsonl_records
 from swarm_diversity.benchmarks.algotune import build_or_load_dataset_cache, evaluate_solver, precompile_cython
 from swarm_diversity.config import ALGOTUNE_SCALE12_NAMES, REPO_ROOT, TASKS_BY_NAME
 
@@ -72,21 +72,20 @@ def main() -> None:
     t0 = time.perf_counter()
     by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for topo, rel in ARCHIVES:
-        with gzip.open(REPO_ROOT / rel, "rt", encoding="utf-8") as f:
-            for ln in f:
-                r = json.loads(ln)
-                if topo == "N12_R4" and r["swarm_size"] != 12:
-                    continue
-                if r["task_name"] not in ALGOTUNE_SCALE12_NAMES:
-                    continue
-                code, cy = _extract_champion(r)
-                by_task[r["task_name"]].append({
-                    "topo": topo, "task_name": r["task_name"], "condition_id": r["condition_id"],
-                    "k_families": r["k_families"],
-                    "old_test_valid": bool(r.get("best_valid_test")), "old_test_speedup": float(r.get("test_speedup", 1.0)),
-                    "old_ood_valid": bool(r.get("best_valid_ood")), "old_ood_speedup": float(r.get("ood_speedup", 1.0)),
-                    "code": code, "cython_code": cy,
-                })
+        path = (REPO_ROOT / rel).resolve(strict=True)
+        for r in iter_jsonl_records(path):
+            if topo == "N12_R4" and r["swarm_size"] != 12:
+                continue
+            if r["task_name"] not in ALGOTUNE_SCALE12_NAMES:
+                continue
+            code, cy = _extract_champion(r)
+            by_task[r["task_name"]].append({
+                "topo": topo, "task_name": r["task_name"], "condition_id": r["condition_id"],
+                "k_families": r["k_families"],
+                "old_test_valid": bool(r.get("best_valid_test")), "old_test_speedup": float(r.get("test_speedup", 1.0)),
+                "old_ood_valid": bool(r.get("best_valid_ood")), "old_ood_speedup": float(r.get("ood_speedup", 1.0)),
+                "code": code, "cython_code": cy,
+            })
 
     avail = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 1))
     tasks = sorted(by_task)

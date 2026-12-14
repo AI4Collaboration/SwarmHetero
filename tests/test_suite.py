@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,19 @@ from swarm_diversity.swarm import (
     compute_emergent_swarm_metrics, extract_ast_features, parse_swarm_metadata,
     render_blackboard, run_swarm, shannon_entropy_bits, write_deterministic_gz,
 )
+
+
+def test_mechanisms_against_archive() -> None:
+    """Recompute the README's trajectory evidence without writing to results/."""
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from scripts.offline_mechanisms import analyze_explore_converge, analyze_negative_control_and_specialization
+
+    expected = json.loads((root / "results/v3_analysis/mechanisms_v3.json").read_bytes())
+    actual = {"explore_converge_n3r16": analyze_explore_converge(),
+              **analyze_negative_control_and_specialization()}
+    assert actual == expected
+    print("  [PASS] test_mechanisms_against_archive")
 
 
 def test_config_and_marginal_balance() -> None:
@@ -198,4 +212,5 @@ if __name__ == "__main__":
     test_blackboard_dedup_and_emergent_metrics()
     test_evaluators_and_unified_swarm()
     test_client_cli_and_analysis()
+    test_mechanisms_against_archive()
     print("ALL SWARMHETERO TESTS PASSED!")

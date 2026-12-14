@@ -9,6 +9,7 @@ import math
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator
+from importlib.util import find_spec
 from pathlib import Path
 from statistics import fmean
 from typing import Any
@@ -145,6 +146,8 @@ def run_v3(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
         md += [f"| `{r['group']}` | **{r['score_0_100']:.1f}** | {r['mean_rank']:.2f} | {r['k_valid']:.2f} | {r['xfam_fork_pct']:.1f}% | {r['champ_xfam_pct']:.1f}% |" for r in rows]
         md += ["", "## Paired Tests (0-100 Score)", ""] + [f"- **{k}**: Δ={s['delta']:+.2f} [{s['ci95'][0]:+.1f}, {s['ci95'][1]:+.1f}] ({s['wins']}W-{s['losses']}L, p={s['p']:.4g})" for k, s in tests.items()]
         (out_dir / "v3_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        if find_spec("matplotlib") is None:
+            return meta
         try:
             import matplotlib
             matplotlib.use("Agg")
@@ -326,6 +329,8 @@ def run_iso(out_dir: Path = REPO_ROOT / "runs/reports") -> dict[str, Any]:
            f"interaction `{interaction['delta']:+.1f}` "
            f"(95% CI [{interaction['ci95'][0]:+.1f}, {interaction['ci95'][1]:+.1f}], p={interaction['p']:.3g})."]
     (out_dir / "v3_iso_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    if find_spec("matplotlib") is None:
+        return meta
     try:
         import matplotlib
         matplotlib.use("Agg")

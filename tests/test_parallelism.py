@@ -45,6 +45,14 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(a, b)
         self.assertIsNot(a, c)
 
+    async def test_missing_adrs_extra_stops_before_provisioning(self):
+        evaluators = Evaluators(run.parse_args([]))
+        with patch("swarm_diversity.benchmarks.adrs.find_spec", return_value=None), \
+                patch("swarm_diversity.benchmarks.adrs.ensure_adrs_cache") as provision:
+            with self.assertRaisesRegex(ValueError, "INSTALL_ADRS=1"):
+                await evaluators.adapter("adrs", "adrs_cloudcast")
+            provision.assert_not_called()
+
     async def test_cancellation_does_not_duplicate_shared_work(self):
         started, release = threading.Event(), threading.Event()
         calls = []

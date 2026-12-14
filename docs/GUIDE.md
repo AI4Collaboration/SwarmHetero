@@ -85,7 +85,26 @@ Other [sampling controls](https://openrouter.ai/docs/api/reference/parameters) c
 
 ### Preview, run and resume
 
-Use Linux, Python 3.10+, `uv`, a C++ compiler and Python development headers. Live AlgoTune needs `INSTALL_ALGOTUNE=1 bash scripts/setup_env.sh`. ALE-Bench also needs Cargo and Rust. Setup runs offline checks after installing packages; `tests/test_suite.py` is a separate integration suite that may download benchmark data.
+**Preview only:** Python 3.10+ is enough. To skip downloading historical traces on a server that supports partial clones, start with a sparse checkout:
+
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/AI4Collaboration/SwarmHetero.git
+cd SwarmHetero
+git sparse-checkout set src scripts
+python3 scripts/run.py --preset screen --dry-run
+```
+
+Run `git sparse-checkout disable` before setup, verification, historical analysis or live execution. Historical presets use local archives to skip completed work; a code-only checkout cannot report their coverage.
+
+**Full checkout:** `bash scripts/setup_env.sh` uses `uv` to install the default AlphaEvolve/ALE-Bench study and numerical reports, then runs offline tests. The report commands write numeric outputs without a plotting dependency. Enable only the extras you need:
+
+| Extra | Setup flag | Purpose |
+|---|---|---|
+| `plots` | `INSTALL_PLOTS=1` | Render report PNGs and regenerate paper figures |
+| `adrs` | `INSTALL_ADRS=1` | SQL tables and Cloudcast graphs |
+| `algotune` | `INSTALL_ALGOTUNE=1` | Live numerical solvers and Cython builds |
+
+Combine flags before `bash scripts/setup_env.sh`, or install all with `uv pip install --python .venv/bin/python -e '.[all]'`. Use Linux for execution. ALE-Bench needs `g++`, Rust and Cargo. AlgoTune needs a C++ compiler and Python development headers. The separate integration suite (`.venv/bin/python tests/test_suite.py`) needs all extras and may download benchmark data.
 
 ```bash
 # Previews: no key, dataset provisioning or model calls.

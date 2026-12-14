@@ -228,12 +228,10 @@ class ExactEquivalenceTests(unittest.TestCase):
         ns: dict = {}
         exec(_ADRS_ENGINE, ns)
         fast_fn = ns["_exact_prefix_hit_pct"]
-        import pandas as pd
 
         rng = np.random.default_rng(7)
         alphabet = ["a", "b", "c", "ab", "aa", ""]
         rows = [[alphabet[int(rng.integers(0, len(alphabet)))] for _ in range(5)] for _ in range(120)]
-        df = pd.DataFrame(rows, columns=[f"c{i}" for i in range(5)])
 
         # Exact reference Trie LCP
         class _Node:
@@ -257,9 +255,9 @@ class ExactEquivalenceTests(unittest.TestCase):
             for c in s:
                 cur = cur.ch.setdefault(c, _Node())
         expected_pct = 100.0 * tot_hit / tot_len
-        self.assertAlmostEqual(fast_fn(df), expected_pct, places=12)
-        self.assertAlmostEqual(fast_fn(df.iloc[::-1]), expected_pct, places=12)
-        self.assertEqual(fast_fn(pd.DataFrame([["长"], ["长"], ["长行"], [""]])), 50.0)
+        self.assertAlmostEqual(fast_fn(rows), expected_pct, places=12)
+        self.assertAlmostEqual(fast_fn(rows[::-1]), expected_pct, places=12)
+        self.assertEqual(fast_fn([["长"], ["长"], ["长行"], [""]]), 50.0)
 
     def test_ast_and_emergent_metrics_exact_match(self):
         codes = [

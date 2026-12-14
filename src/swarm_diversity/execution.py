@@ -37,7 +37,8 @@ class Evaluators:
             from swarm_diversity.benchmarks.alphaevolve import AlphaEvolveAdapter
             return AlphaEvolveAdapter(task, self.parallel)
         if bm == "adrs":
-            from swarm_diversity.benchmarks.adrs import ADRSAdapter, ensure_adrs_cache
+            from swarm_diversity.benchmarks.adrs import ADRSAdapter, check_adrs_dependencies, ensure_adrs_cache
+            check_adrs_dependencies(task)
             if bm not in self.prepared:
                 self.prepared[bm] = asyncio.create_task(asyncio.to_thread(ensure_adrs_cache))
             await self.prepared[bm]

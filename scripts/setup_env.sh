@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install the core by default. Opt in to large numerical dependencies for live AlgoTune runs.
+# Install only the default study and numerical analysis unless extras are requested.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -14,11 +14,13 @@ if [ ! -x ".venv/bin/python" ]; then
   uv venv .venv
 fi
 
-if [ "${INSTALL_ALGOTUNE:-0}" = "1" ]; then
-  uv pip install --python .venv/bin/python -e ".[algotune]"
-else
-  uv pip install --python .venv/bin/python -e .
-fi
+extras=()
+if [[ "${INSTALL_ALGOTUNE:-0}" == 1 ]]; then extras+=(algotune); fi
+if [[ "${INSTALL_ADRS:-0}" == 1 ]]; then extras+=(adrs); fi
+if [[ "${INSTALL_PLOTS:-0}" == 1 ]]; then extras+=(plots); fi
+target=.
+if (( ${#extras[@]} )); then target=".[$(IFS=,; echo "${extras[*]}")]"; fi
+uv pip install --python .venv/bin/python -e "$target"
 
 # Offline checks only. The legacy integration suite provisions external datasets.
 .venv/bin/python scripts/run.py --verify

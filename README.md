@@ -149,10 +149,10 @@ These historical scores use within-task **z-scores**, not the V3 0–100 scale. 
 ## Reproduce and preview
 
 ```bash
-bash scripts/setup_env.sh
+python3 scripts/run.py --preset screen --dry-run  # Python 3.10+, no install
+bash scripts/setup_env.sh                         # Core analysis and default study
 .venv/bin/python -m swarm_diversity.analysis v3
 .venv/bin/python -m swarm_diversity.analysis iso_audited
-.venv/bin/python scripts/run.py --preset screen --dry-run
 ```
 
-No model requests. See the [experiment guide](docs/GUIDE.md) for scoring, controls and execution.
+No model requests. See the [guide](docs/GUIDE.md#preview-run-and-resume) for a code-only checkout, optional packages and execution.

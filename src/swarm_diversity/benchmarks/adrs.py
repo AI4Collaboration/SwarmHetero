@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import fcntl
+from importlib.util import find_spec
 import json
 import os
 import shutil
@@ -33,6 +34,17 @@ _ADRS_SYSTEM = (
     "You are an autonomous distributed systems and database researcher solving an open-ended ADRS systems optimization problem. "
     "Optimize for both verified dev performance and strong generalization across unseen workloads/traces."
 )
+
+
+def check_adrs_dependencies(task: str) -> None:
+    """Fail before acquiring traces or buying a response for an unavailable judge."""
+    required = {
+        "adrs_llm_sql": ("pandas",),
+        "adrs_cloudcast": ("networkx", "pandas", "graphviz", "colorama"),
+    }
+    missing = [name for name in required.get(task, ()) if find_spec(name) is None]
+    if missing:
+        raise ValueError(f"{task} needs {', '.join(missing)}. Run INSTALL_ADRS=1 bash scripts/setup_env.sh")
 
 
 def ensure_adrs_cache() -> Path:
@@ -139,11 +151,11 @@ def _shm_base():
     p = Path("/dev/shm")
     return str(p) if (p.is_dir() and os.access(p, os.W_OK | os.X_OK)) else None
 
-def _exact_prefix_hit_pct(df):
+def _exact_prefix_hit_pct(rows):
     # Each nonempty prefix contributes exactly frequency - 1 hits in any
     # insertion order. Its occurrences form one contiguous sorted interval,
     # so summing adjacent LCPs counts exactly those hits, even for duplicates.
-    rows = sorted(map("".join, df.to_numpy().tolist()))
+    rows = sorted(map("".join, rows))
     tot_len = sum(map(len, rows))
     tot_hit = 0
     for a, b in zip(rows, rows[1:]):
@@ -280,7 +292,7 @@ def handle_request(pl, ctx):
                     os_ = out.fillna("").astype(str)
                     if sorted(os_[cols].to_numpy().tolist()) != ref_rows:
                         raise ValueError(f"Row multiset mismatch on {fnm}")
-                    hit = _exact_prefix_hit_pct(os_)
+                    hit = _exact_prefix_hit_pct(os_.to_numpy().tolist())
                     scs.append(0.95 * float(hit) + 0.05 * (100.0 / (1.0 + dt)))
                 return float(np.mean(scs))
             t0 = time.perf_counter(); dev_sc = run_t(ctx["dev"]); dev_dt = time.perf_counter() - t0
@@ -313,6 +325,7 @@ print(json.dumps(handle_request(pl, ctx)))
 
 
 def evaluate_adrs(task_name: str, code: str, eval_sealed: bool = False, timeout_s: float = 25.0) -> ADRSEvalResult:
+    check_adrs_dependencies(task_name)
     ensure_adrs_cache()
     try:
         ast.parse(code)

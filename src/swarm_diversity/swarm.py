@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import fcntl
 import hashlib
 import inspect
 import math
@@ -12,21 +11,23 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, IO, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 
 import numpy as np
 
 from swarm_diversity.archive import count_transport_errors, iter_jsonl_records, write_deterministic_gz
-from swarm_diversity.client import LLMResponse, OpenRouterClient
 from swarm_diversity.config import ConditionSpec, PROMPT_POSTURES
-from swarm_diversity.progress import RunJournal
+from swarm_diversity.progress import RunJournal, acquire_runner_lock
+from swarm_diversity.protocol import LLMResponse
+
+if TYPE_CHECKING:
+    from swarm_diversity.client import OpenRouterClient
 
 SINGLE_THREAD_BLAS_ENV: dict[str, str] = {
     "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
@@ -45,18 +46,6 @@ def candidate_env() -> dict[str, str]:
         "PYTHONNOUSERSITE": "1",
         **SINGLE_THREAD_BLAS_ENV,
     }
-
-
-def acquire_runner_lock(out_dir: Path, label: str) -> IO[str]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    fp = open(out_dir / ".runner.lock", "w", encoding="utf-8")
-    try:
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fp.close()
-        print(f"[{label}] {out_dir} is already locked by another process; exiting.", flush=True)
-        sys.exit(1)
-    return fp
 
 
 def load_completed_keys(out_dir: Path, task_key: str) -> set[tuple[str, str]]:

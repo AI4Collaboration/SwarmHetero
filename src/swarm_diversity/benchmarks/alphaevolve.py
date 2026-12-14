@@ -9,6 +9,7 @@ import sys
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from swarm_diversity.config import ALPHAEVOLVE_16_TASKS
 from swarm_diversity.fork_eval import DiskEvalCache, ForkWorkerPool
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
@@ -18,13 +19,6 @@ from swarm_diversity.swarm import (
 
 _AE_POOL = ForkWorkerPool(max_total_servers=16)
 _AE_CACHE = DiskEvalCache("alphaevolve")
-
-ALPHAEVOLVE_16_TASKS: list[str] = [
-    "ae_circle_packing_square", "ae_circle_packing_rectangle", "ae_heilbronn_triangle", "ae_heilbronn_convex",
-    "ae_erdos_minimum_overlap", "ae_first_autocorr", "ae_second_autocorr", "ae_third_autocorr",
-    "ae_hexagon_packing", "ae_max_min_ratio_2d", "ae_max_min_ratio_3d", "ae_sums_and_differences",
-    "ae_uncertainty_hermite", "ae_kissing_9d", "ae_cap_set_f3_6", "ae_extremal_girth5",
-]
 
 _AE_SYSTEM = (
     "You are an autonomous mathematician and scientific computing researcher solving an open-ended AlphaEvolve mathematical construction problem. "

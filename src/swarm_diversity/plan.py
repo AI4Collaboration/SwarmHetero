@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
+from itertools import zip_longest
 from pathlib import Path
 
 from swarm_diversity.archive import (
     count_transport_errors, decode_json, encode_record, index_merged, iter_jsonl_records,
     load_summaries, run_status, summary, write_archive,
 )
-from swarm_diversity.benchmarks import ADRS_4_TASKS, ALPHAEVOLVE_16_TASKS
-from swarm_diversity.client import resolve_chat_completions_url, resolve_model_id
+from swarm_diversity.protocol import resolve_chat_completions_url, resolve_model_id
 from swarm_diversity.config import (
-    ALE_25_FAST_TASKS, ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID,
+    ADRS_4_TASKS, ALPHAEVOLVE_16_TASKS, ALE_25_FAST_TASKS, ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID,
     MODELS, PROMPT_POSTURES, RESULTS_DIR, SUITE_ID_MAP, TASKS_BY_NAME,
 )
 from swarm_diversity.progress import RunJournal, digest
@@ -189,6 +190,28 @@ class Plan:
     calls: int
     saved: int
     flagged: int
+
+
+def ordered_jobs(plans: list[Plan]) -> list[tuple[Plan, str, str]]:
+    """Alternate families instead of dispatching an entire single-model arm at once."""
+    queues = []
+    for p in plans:
+        # Each task's different treatments can reuse the prepared evaluator. Cycle
+        # through rosters before starting more treatments of the same roster.
+        repeats = Counter()
+        priority = {}
+        for i, cid in enumerate(p.study.conditions):
+            condition = CONDITIONS_BY_ID[cid]
+            roster = tuple(sorted(condition.roster))
+            priority[cid] = (-condition.rounds * condition.swarm_size, repeats[roster], i)
+            repeats[roster] += 1
+        grouped = defaultdict(list)
+        for task, cid in p.pending:
+            grouped[task].append(cid)
+        queues.append([[(p, task, cid) for cid in sorted(grouped[task], key=priority.get)]
+                       for task in sorted(grouped)])
+    # Interleave by task across studies. The client still gates every POST.
+    return [job for row in zip_longest(*queues) for group in row if group for job in group]
 
 
 def _source_dirs(directory: Path) -> list[Path]:

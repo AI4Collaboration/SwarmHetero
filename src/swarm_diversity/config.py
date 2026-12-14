@@ -86,6 +86,15 @@ ALGOTUNE_SCALE12_NAMES: list[str] = [
 ]
 TASKS_BY_NAME: dict[str, TaskSpec] = {t.name: t for t in ALGOTUNE_55_TASKS}
 
+ADRS_4_TASKS: list[str] = ["adrs_cant_be_late", "adrs_cloudcast", "adrs_llm_sql", "adrs_txn_scheduling"]
+
+ALPHAEVOLVE_16_TASKS: list[str] = [
+    "ae_circle_packing_square", "ae_circle_packing_rectangle", "ae_heilbronn_triangle", "ae_heilbronn_convex",
+    "ae_erdos_minimum_overlap", "ae_first_autocorr", "ae_second_autocorr", "ae_third_autocorr",
+    "ae_hexagon_packing", "ae_max_min_ratio_2d", "ae_max_min_ratio_3d", "ae_sums_and_differences",
+    "ae_uncertainty_hermite", "ae_kissing_9d", "ae_cap_set_f3_6", "ae_extremal_girth5",
+]
+
 ALE_25_FAST_TASKS: list[str] = [
     "ahc002", "ahc006", "ahc009", "ahc010", "ahc004", "ahc005", "ahc007", "ahc012", "ahc021",
     "ahc024", "ahc026", "ahc028", "ahc032", "ahc034", "ahc039", "ahc041", "ahc042", "ahc044",
@@ -142,7 +151,7 @@ def _dkg_quad(prefix: str, n: int, rounds: int, mode: SwarmMode, tag: str) -> li
     ]
 
 
-# V3 Equal-Strength 3-Family Suites (exact 1/3 D + 1/3 K + 1/3 G balance)
+# V3 balanced three-family suites (exact 1/3 D + 1/3 K + 1/3 G balance)
 V3_N3_CONDITIONS: list[ConditionSpec] = [
     ConditionSpec(f"V3_N3_K{len(set(c))}_{c}", len(set(c)), 3, tuple(_F[x] for x in c), "blackboard", 4, f"v3_n3_k{len(set(c))}")
     for c in ("DDD", "KKK", "GGG", "DDK", "KKG", "GGD", "DKG")

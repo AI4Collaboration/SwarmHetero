@@ -19,8 +19,9 @@ from scipy.stats import wilcoxon
 from swarm_diversity.archive import (
     iter_jsonl_records, load_summaries as _load_run_summaries, preload_summaries as _preload_summaries,
 )
-from swarm_diversity.benchmarks.alphaevolve import ALPHAEVOLVE_16_TASKS
-from swarm_diversity.config import ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP
+from swarm_diversity.config import (
+    ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, ALPHAEVOLVE_16_TASKS, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP,
+)
 from swarm_diversity.plan import AXES
 
 _OOD_FN = {

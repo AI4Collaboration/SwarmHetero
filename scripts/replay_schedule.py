@@ -7,17 +7,18 @@ from itertools import count, zip_longest
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import run
-from swarm_diversity.swarm import iter_jsonl_records
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarm_diversity.archive import iter_jsonl_records
+from swarm_diversity.config import RESULTS_DIR
+from swarm_diversity.plan import PRIMARY_FOCUSED_BENCHMARKS, Plan, ordered_jobs, studies
 
 
 def inputs():
     plans, traces = [], {}
-    for study in run.studies("iso", run.PRIMARY_FOCUSED_BENCHMARKS):
+    for study in studies("iso", PRIMARY_FOCUSED_BENCHMARKS):
         if study.suite != "v3_n3_r16":
             continue
-        directory = run.RESULTS_DIR / study.name
+        directory = RESULTS_DIR / study.name
         for record in iter_jsonl_records(directory / "runs.jsonl.gz"):
             steps = record["steps"]
             assert len(steps) == 48
@@ -26,7 +27,7 @@ def inputs():
                 for i in range(0, len(steps), 3)
             ]
         pending = [(t, c) for t in study.tasks for c in study.conditions if (t, c) in traces]
-        plans.append(run.Plan(study, directory, pending, 48 * len(pending), 0, 0))
+        plans.append(Plan(study, directory, pending, 48 * len(pending), 0, 0))
     if not traces:
         raise RuntimeError("Missing N=3 R=16 histories")
     return plans, traces
@@ -74,7 +75,7 @@ def replay(order, traces, workers, caps):
 if __name__ == "__main__":
     plans, traces = inputs()
     previous = old_order(plans)
-    current = [(task, cid) for _, task, cid in run.ordered_jobs(plans)]
+    current = [(task, cid) for _, task, cid in ordered_jobs(plans)]
     assert sorted(previous) == sorted(current) == sorted(traces)
     print(f"{len(current)} runs, {48 * len(current)} slots; simulated wall time, generation only")
     for workers in (8, 16, 32):

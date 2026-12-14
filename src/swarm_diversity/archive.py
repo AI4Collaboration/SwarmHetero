@@ -15,14 +15,23 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from isal import igzip
-import msgspec
-
 from swarm_diversity.config import CONDITIONS_BY_ID, ConditionSpec
 from swarm_diversity.progress import digest
 
+try:
+    from isal import igzip
+except ImportError:  # A source checkout supports previews before installation.
+    igzip = None
+
+try:
+    import msgspec
+except ImportError:
+    msgspec = None
+
 
 def decode_json(data: bytes):
+    if msgspec is None:
+        return json.loads(data)
     try:
         return msgspec.json.decode(data)
     except msgspec.DecodeError:
@@ -35,7 +44,7 @@ def iter_jsonl_records(path: Path) -> Iterator[dict[str, Any]]:
     """Missing sources are normal; silently dropping corrupt runs is not."""
     if not path.exists():
         return
-    stream = igzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")
+    stream = (igzip or gzip).open(path, "rb") if path.suffix == ".gz" else path.open("rb")
     with io.BufferedReader(stream, 1024 * 1024) as reader:
         for num, line in enumerate(reader, 1):
             if line.isspace():
@@ -56,7 +65,7 @@ def encode_record(record: dict) -> bytes:
 
 def write_archive(out_gz: Path, lines: Iterable[bytes]) -> bool:
     """Publish only after the full gzip stream has been closed successfully."""
-    compact = os.environ.get("SWARM_COMPACT_GZIP") == "1"
+    compact = igzip is None or os.environ.get("SWARM_COMPACT_GZIP") == "1"
     writer, level = (gzip.GzipFile, 6) if compact else (igzip.IGzipFile, 3)
     out_gz.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=out_gz.parent, delete=False) as raw:

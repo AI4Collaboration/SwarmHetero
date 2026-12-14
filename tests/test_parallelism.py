@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import run
+from swarm_diversity.execution import Evaluators
+from swarm_diversity.plan import ordered_jobs
 from swarm_diversity.benchmarks import algotune
 from swarm_diversity.fork_eval import ForkWorkerPool
 from swarm_diversity.swarm import OpenEndedAdapter
@@ -26,17 +28,17 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
                 jobs = [(t, c) for t in study.tasks for c in study.conditions]
                 plans.append(run.Plan(study, Path(study.name), jobs, 0, 0, 0))
             expected = Counter((p.directory, t, c) for p in plans for t, c in p.pending)
-            ordered = run.ordered_jobs(plans)
+            ordered = ordered_jobs(plans)
             self.assertEqual(Counter((p.directory, t, c) for p, t, c in ordered), expected)
             if preset == "screen":
                 models = {m for _, _, cid in ordered[:3] for m in run.CONDITIONS_BY_ID[cid].roster}
                 self.assertEqual(models, {"deepseek", "kimi", "glm"})
             plans[0].pending = plans[0].pending[1::3]
-            self.assertEqual(len(run.ordered_jobs(plans)), sum(len(p.pending) for p in plans))
+            self.assertEqual(len(ordered_jobs(plans)), sum(len(p.pending) for p in plans))
 
     async def test_adapter_lifetime_is_one_launch(self):
         args = run.parse_args([])
-        first, second = run.Evaluators(args), run.Evaluators(args)
+        first, second = Evaluators(args), Evaluators(args)
         task = "ae_circle_packing_square"
         a, b, c = await asyncio.gather(first.adapter("alphaevolve", task), first.adapter("alphaevolve", task),
                                        second.adapter("alphaevolve", task))

@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import run
+from swarm_diversity import execution
 from swarm_diversity.client import (
     BudgetExceededError, FatalAuthError, LLMResponse, OpenRouterClient, RequestRejectedError, _AdaptiveLimiter,
 )
@@ -40,9 +42,28 @@ def adapter():
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_preview_and_resume_without_site_packages(self):
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cmd = [sys.executable, "-S", "scripts/run.py", "--benchmark", "adrs", "--tasks",
+                   "adrs_cloudcast", "--conditions", "V3_N3_K3_DKG", "--out-dir", tmp]
+            initial = subprocess.check_output(cmd, cwd=repo, text=True)
+            self.assertIn("12 calls, 0 checkpointed slots", initial)
+            journal = RunJournal(directory, "adrs_cloudcast", CONDITIONS_BY_ID["V3_N3_K3_DKG"],
+                                 run.protocol_id("compact", None, 0))
+            journal.reply(1, 0, response("deepseek"))
+            self.assertIn("11 calls, 1 checkpointed slots", subprocess.check_output(cmd, cwd=repo, text=True))
+            steps = [dict(agent_idx=i % 3, round_idx=i // 3 + 1, finish_reason="stop") for i in range(12)]
+            write_deterministic_gz(directory / "runs.jsonl.gz", [
+                dict(condition_id="V3_N3_K3_DKG", task_name="adrs_cloudcast", steps=steps)
+            ])
+            self.assertIn("0 pending runs", subprocess.check_output(cmd, cwd=repo, text=True))
+
     def test_previews_never_construct_clients_or_prepare_data(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "OpenRouterClient") as client, \
-                patch.object(run, "build_or_load_dataset_cache") as build, redirect_stdout(io.StringIO()) as stream:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(execution, "OpenRouterClient") as client, \
+                patch("swarm_diversity.benchmarks.algotune.build_or_load_dataset_cache") as build, \
+                redirect_stdout(io.StringIO()) as stream:
             run.dispatch(run.parse_args(["--benchmark", "algotune", "--dry-run", "--tasks", "set_cover",
                                          "--out-dir", tmp]))
             for preset in ("screen", "controls_prompt", "controls_decode", "combined", "focus", "three_axis", "communication"):
@@ -79,7 +100,7 @@ class RuntimeTests(unittest.TestCase):
                 patch.dict(os.environ, {"OPENAI_BASE_URL": "http://localhost", "OPENAI_API_KEY": "EMPTY"}), \
                 patch.object(OpenRouterClient, "_send_once", send), \
                 patch.object(OpenRouterClient, "_cooldown", return_value=0), \
-                patch.object(run.Evaluators, "adapter", new_callable=AsyncMock, return_value=fake):
+                patch.object(execution.Evaluators, "adapter", new_callable=AsyncMock, return_value=fake):
             common = ["--benchmark", "adrs", "--tasks", "adrs_cloudcast",
                       "--conditions", "V3_N3_K3_DKG", "--out-dir", tmp, "--skip-preflight"]
             with self.assertRaises(BudgetExceededError), patch("sys.stderr", io.StringIO()):
@@ -90,7 +111,7 @@ class RuntimeTests(unittest.TestCase):
             run.dispatch(run.parse_args([*common, "--execute", "--max-calls", "10"]))
             self.assertEqual(len(calls), 12)
             self.assertTrue((Path(tmp) / "runs.jsonl.gz").exists())
-            with patch.object(run, "OpenRouterClient") as client:
+            with patch.object(execution, "OpenRouterClient") as client:
                 run.dispatch(run.parse_args([*common, "--execute", "--max-calls", "10"]))
                 client.assert_not_called()
 

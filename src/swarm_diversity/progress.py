@@ -5,11 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
+from typing import IO
 
-from swarm_diversity.client import LLMResponse
+from swarm_diversity.protocol import LLMResponse
 from swarm_diversity.config import ConditionSpec
+
+
+def acquire_runner_lock(out_dir: Path, label: str) -> IO[str]:
+    import fcntl
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fp = open(out_dir / ".runner.lock", "w", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fp.close()
+        print(f"[{label}] {out_dir} is already locked by another process; exiting.", flush=True)
+        sys.exit(1)
+    return fp
 
 
 def digest(value) -> str:

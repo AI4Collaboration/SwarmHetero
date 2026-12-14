@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from swarm_diversity.config import ADRS_4_TASKS
 from swarm_diversity.fork_eval import DiskEvalCache, ForkWorkerPool
 from swarm_diversity.swarm import (
     OpenEndedAdapter,
@@ -28,8 +29,6 @@ _ADRS_CACHE = DiskEvalCache("adrs")
 
 ADRS_CACHE = Path(os.environ.get("SWARM_ADRS_CACHE", "/tmp/bmk_cache/adrs"))
 ADRS_UPSTREAM_REPO = "https://github.com/lynnliu030/ADRS.git"
-ADRS_4_TASKS: list[str] = ["adrs_cant_be_late", "adrs_cloudcast", "adrs_llm_sql", "adrs_txn_scheduling"]
-
 _ADRS_SYSTEM = (
     "You are an autonomous distributed systems and database researcher solving an open-ended ADRS systems optimization problem. "
     "Optimize for both verified dev performance and strong generalization across unseen workloads/traces."

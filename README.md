@@ -12,10 +12,12 @@
 
 ## Justification
 
+- **Why DeepSeek, Kimi and GLM?** In the [earlier 100-task study](results/cross_benchmark/swarm_report.md), each had the highest mean single-family score on at least one benchmark: DeepSeek on AlphaEvolve, Kimi on ADRS and ALE-Bench, and GLM on AlgoTune under the original timer. Nemotron ranked last on all four. Retaining the other three lets us study different strengths without one unusually weak team pulling down the baseline.
 - **Why three agents?** This is the smallest team with one member from each family. Averaging the three single-family baselines gives each family equal weight on both sides without assuming the models are equally strong.
 - **Why a shared board?** Agents can adopt, challenge or ignore a peer’s idea. Without assigned roles or a prescribed workflow, we can observe how agents choose to coordinate.
 - **Why 16 rounds?** At 48 calls, 3 × 16 allows 15 rounds of revision. In the [40-task comparison](results/v3_analysis/v3_iso_meta.json), the gap between mixed and single-family teams was largest at 3 × 16, ahead of 6 × 8 and 12 × 4. The budget matches calls, not tokens, cost or elapsed time.
 - **Why these 24 tasks?** The mixed team previously won on [11 of 16 AlphaEvolve tasks and 7 of 8 ALE-Bench tasks](docs/GUIDE.md). Neither benchmark uses repeated-input speedup as its objective. This follow-up tests whether one family can recover a gain where we already observed it.
+- **Why vary only temperature?** It changes how strongly sampling favors likely tokens. Leaving `top_p` and `top_k` unspecified lets us vary one sampling parameter at a time. The [temperature controls](docs/GUIDE.md) test whether mixing temperatures helps, not whether all decoding strategies have the same effect.
 
 ## What the default screen tests
 
@@ -26,7 +28,7 @@
 | Single-family baseline | Same model, prompt and temperature; separate responses | 3 |
 | Mixed families | Model family only: DeepSeek, Kimi, GLM | 1 |
 | Varied prompts | One family, three prompt preferences: explore, optimize, audit | 3 |
-| Varied decoding | One family, three temperatures: 0.1, 0.4, 0.9 | 3 |
+| Varied temperature | One family, neutral prompt, temperatures 0.1, 0.4 and 0.9 | 3 |
 
 The screen asks which team scores higher. To distinguish the benefit of **variation** from the benefit of one particular prompt or temperature, the [follow-up controls](docs/GUIDE.md) also run teams where all three agents use the same setting. Model family is a proxy for different weights, not an intervention on weights alone.
 

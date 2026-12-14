@@ -14,10 +14,10 @@ Run in gated stages into the same output root so earlier runs are automatically 
 
 | Preset | Conditions per task | Calls on 24 tasks before retries | Gate / Purpose |
 |---|---:|---:|---|
-| `screen` (default preview) | 10 | 11,520 | Direct comparison: `3×Homo`, `1×DKG`, `3×Prompt-Het`, `3×Decode-Het` |
+| `screen` (default preview) | 10 | 11,520 | Three single-family baselines, one mixed-family team, three varied-prompt teams and three varied-temperature teams |
 | `controls_prompt` | 9 | 10,368 | Fixed-prompt controls (`D/K/G × explore/optimize/audit`); run **only** if Prompt beats Homo in `screen` |
-| `controls_decode` | 6 | 6,912 | Fixed-temperature controls (`T=0.1, 0.9`, reusing `T=0.4` from `neutral`); run **only** if Decode beats Homo in `screen` |
-| `combined` | 3 | 3,456 | Combined `Prompt + Decoding` ceiling (1 run per family, rotated by task); run **only** if single-axis partially recovers |
+| `controls_decode` | 6 | 6,912 | Fixed-temperature controls (`T=0.1, 0.9`, reusing `T=0.4` from `neutral`); run **only** if varied temperatures beat the single-family baseline in `screen` |
+| `combined` | 3 | 3,456 | Vary both prompt and temperature (one run per family, rotated by task); run **only** if one intervention partially recovers the family gain |
 | `focus` | 25 | 28,800 | Full `screen + controls_prompt + controls_decode` |
 | `communication` | 8 | 9,216 | Neutral teams with and without a shared board (`v3_n3_r16` vs. `v3_i3_r16`) |
 | `three_axis` | 38 | 43,776 | Full matrix (`focus + 6 DKG prompt + 4 independent + 3 combined`) |
@@ -58,7 +58,30 @@ Read the results as three distinct comparisons:
 | `K` | Kimi | `moonshotai/kimi-k3.1-pro` | `high` | 65,536 |
 | `G` | GLM | `z-ai/glm-5.3-flash` | `high` | 128,000 |
 
-These are requested API settings. Open weights make local replication possible, but an API identifier does not prove that checkpoints, hidden instructions or effective reasoning budgets are identical. A rejected reasoning setting stops the launch instead of silently changing the treatment. The legacy four-family archive also includes Nemotron.
+These are requested API settings. An API identifier does not establish identical checkpoints, hidden instructions or effective reasoning budgets across providers. A rejected reasoning setting stops the launch instead of silently changing the treatment.
+
+### Why DeepSeek, Kimi and GLM?
+
+The [earlier four-family comparison](../results/cross_benchmark/swarm_report.md) helps explain the roster: the three retained families each led at least one benchmark. These are **four-agent, three-round team scores**, not individual model rankings. Each row below reports mean held-out scores standardized within each task across the 11 shared-board conditions. Higher is better.
+
+| Single-family team | ADRS | AlphaEvolve | AlgoTune | ALE-Bench | All 100 tasks |
+|---|---:|---:|---:|---:|---:|
+| DeepSeek | −0.071 | **+0.328** | +0.080 | +0.180 | +0.139 |
+| Kimi | **+0.179** | +0.310 | −0.054 | **+0.652** | +0.190 |
+| GLM | −0.107 | −0.391 | **+0.244** | −0.243 | +0.007 |
+| Nemotron | −0.948 | −1.628 | −1.171 | −1.192 | −1.240 |
+
+The three retained teams had different strengths and a narrower range of overall scores. Excluding the lowest-scoring team reduces the risk that a weak baseline drives the apparent benefit of mixing. These are historical observations, not evidence that the three models are equally capable or that this is the best possible trio. The [archived values](../results/cross_benchmark/swarm_meta.json) use the original AlgoTune timer. The later `fresh_v2` audit covers V3 winners, not this earlier comparison.
+
+We keep the V3 roster for the 24-task follow-up, including GLM even though AlgoTune is optional. In the archived 3 × 16 mixed teams, the development evaluator selected DeepSeek’s submission on 8 tasks, Kimi’s on 7 and GLM’s on 9 (see the [AlphaEvolve](../results/v3_iso_ae_n3r16/runs.jsonl.gz) and [ALE-Bench](../results/v3_iso_ale_n3r16/runs.jsonl.gz) records, `best_model` for `V3_N3R16_K3_DKG`). This counts who submitted the selected code, not who originated the idea or won on held-out data.
+
+### What the decoding comparison measures
+
+`decoding` in the analysis output means **temperature variation only**. Within each family, the three agents receive the same neutral instructions. The [client](../src/swarm_diversity/client.py) requests temperatures 0.1, 0.4 and 0.9 and leaves other sampling parameters unspecified. Lower temperature concentrates probability on likely tokens; higher temperature flattens the distribution. The same temperature need not produce the same diversity across models.
+
+The relevant control is not just three agents at 0.4. For each task and family, compare the mixed-temperature team with the **mean** of three fixed teams: `(0.1, 0.1, 0.1)`, `(0.4, 0.4, 0.4)` and `(0.9, 0.9, 0.9)`. Both sides then give equal weight to each temperature. A positive difference means mixing beat the average fixed setting, not necessarily the best one. The screen alone cannot establish this contrast; `controls_decode` supplies the missing fixed teams.
+
+Other [sampling controls](https://openrouter.ai/docs/api/reference/parameters) change different parts of the decision. `top_p` retains the most likely tokens up to a cumulative probability threshold, `top_k` caps their count, and repetition penalties change the scores of previously seen tokens. Omitted parameters use provider defaults. A separate `top_p` comparison should first verify endpoint support, hold temperature fixed and use matched fixed-`top_p` teams. It is not part of the current presets.
 
 ### Preview, run and resume
 

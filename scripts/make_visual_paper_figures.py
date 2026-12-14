@@ -1,24 +1,11 @@
 #!/usr/bin/env python3
-"""Generate the 3 ICML borderless editorial visual paper figures (vector PDF + 300-DPI PNG) for SwarmHetero.
-
-Uses the high-resolution transparent SwarmHarm-style upright robot head sprites (`paper_figures/sprites/*.png`)
-in a borderless editorial layout (pastel wash panels, flat colored header bars, zero nested white boxes):
-
-  - Fig 1 (`paper_figures/fig1_main_framework.{pdf,png}`):
-      Top-Left: 4 Orthogonal Benchmark Categories (ADRS 4T, AlphaEvolve 16T, AlgoTune 55T, ALE-Bench 25T = 100 Tasks)
-      Bottom-Left: Progressive Heterogeneity (K = 1 -> 2 -> 3) with SwarmHarm robot heads
-      Right: Borderless 2x2 Behavioral Regimes & Core Findings
-  - Fig 2 (`paper_figures/fig2_swarm_record.{pdf,png}`):
-      Concrete real 4-round swarm collaboration transcript (V3_N12_K3_DKG4 on minimum_volume_ellipsoid:
-      38.4x -> 165.4x -> 197.0x -> 15,271x Dev / 38,719x OOD) with SwarmHarm robot heads & speech cards
-  - Fig 3 (`paper_figures/fig3_emergent_modes.{pdf,png}`):
-      Paired contrastive Homo (K=1) vs. Hetero (K=3) Emergent Behavior Modes across 3 parallel axes:
-      (I) Search Dynamics, (II) Division of Labor, (III) Generalization & Peer Audit (pure visual, zero number dumps)
-"""
+"""Render the framework, Wasserstein trace, behavior diagrams and results to paper_figures/."""
 
 from __future__ import annotations
 
+import json
 import math
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -30,6 +17,7 @@ from matplotlib.patches import Ellipse, FancyArrowPatch, FancyBboxPatch
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 OUT_DIR = REPO_ROOT / "paper_figures"
 SPRITE_DIR = OUT_DIR / "sprites"
 
@@ -570,8 +558,10 @@ def make_fig3() -> None:
 
 
 def make_fig4() -> None:
-    """Publication 3-panel quantitative results figure from verified JSON artifacts (zero hardcoded guesses)."""
-    import json
+    """Use the same timing audit as the README's numerical comparison."""
+    from swarm_diversity.analysis import _iso_metrics
+
+    allocation = _iso_metrics(audited=True)["primary_40t"]
     mech = json.loads((REPO_ROOT / "results/v3_analysis/mechanisms_v3.json").read_text(encoding="utf-8"))
     ec = mech["explore_converge_n3r16"]["rounds"]
     cf = mech["cost_frontier_100t"]
@@ -616,9 +606,9 @@ def make_fig4() -> None:
 
     # Panel B: 40-Task B=48 Width vs Depth Curve (fresh_v2 audited AlgoTune timings)
     ax = axes[1]
-    xs = [0, 1, 2]
-    hom = [55.3, 53.7, 50.1]
-    het = [62.5, 54.8, 69.8]
+    xs = range(len(allocation))
+    hom = [round(row["homo_0_100"], 1) for row in allocation]
+    het = [round(row["hetero_0_100"], 1) for row in allocation]
     ax.plot(xs, hom, "o--", lw=2.0, ms=5.5, color=C_RED, label="Single family (K=1)")
     ax.plot(xs, het, "s-", lw=2.2, ms=6.0, color=C_TEAL, label="Mixed families (K=3)")
     for i, (h, k) in enumerate(zip(hom, het)):
@@ -642,7 +632,8 @@ def make_fig4() -> None:
     ax.plot(rs, s_hom, "o--", lw=1.8, ms=3.2, color=C_RED, label="Score K=1")
     ax.plot(rs, s_het, "s-", lw=2.0, ms=3.4, color=C_TEAL, label="Score K=3")
     ax.axvline(5, color="#94A3B8", ls=":", lw=1.0)
-    ax.annotate("Round 5 breakout\n(p = 0.0019)", xy=(5, 70.2), xytext=(1.2, 83.0),
+    ax.annotate(f"Round 5 breakout\n(p = {ec['5']['dev_p']:.4f})",
+                xy=(5, round(ec["5"]["dev_0_100_hetero"], 1)), xytext=(1.2, 83.0),
                 fontsize=6.2, color=INK, fontfamily="serif",
                 arrowprops=dict(arrowstyle="->", color="#64748B", lw=0.8))
     ax.set_xlabel("Round (N=3, R=16)", fontsize=7.5)
@@ -673,9 +664,6 @@ def _save(fig: plt.Figure, stem: str) -> None:
     fig.savefig(pdf_p, bbox_inches="tight", pad_inches=0.04)
     fig.savefig(png_p, dpi=300, bbox_inches="tight", pad_inches=0.04)
     plt.close(fig)
-    art_dir = Path("/opt/cursor/artifacts/assets")
-    art_dir.mkdir(parents=True, exist_ok=True)
-    (art_dir / f"{stem}_v8.png").write_bytes(png_p.read_bytes())
     print(f"Saved {pdf_p} & {png_p}")
 
 

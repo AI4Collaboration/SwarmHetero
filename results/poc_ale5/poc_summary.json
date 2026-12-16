@@ -1,0 +1,653 @@
+{
+  "poc": "ale_bench_5task_gate1_compact_board",
+  "tasks": [
+    "ahc002",
+    "ahc006",
+    "ahc009",
+    "ahc010",
+    "ahc004"
+  ],
+  "n_runs": 25,
+  "n_calls": 1200,
+  "saved_record_usd": 82.46,
+  "decomp": {
+    "metric": "private Elo",
+    "coverage": {
+      "independent": {
+        "runs": 15,
+        "excluded": 0
+      },
+      "neutral": {
+        "runs": 5,
+        "excluded": 0
+      },
+      "dkg_reps": {
+        "runs": 5,
+        "excluded": 0
+      }
+    },
+    "t2_replicates_per_task": {
+      "ahc002": 2,
+      "ahc006": 2,
+      "ahc009": 2,
+      "ahc010": 2,
+      "ahc004": 2
+    },
+    "room_48call_2x2": {
+      "pure_selection_c2_minus_c1": {
+        "tasks": [
+          "ahc002",
+          "ahc004",
+          "ahc006",
+          "ahc009",
+          "ahc010"
+        ],
+        "left_mean": 2446.985185185185,
+        "right_mean": 2355.5333333333333,
+        "n": 5,
+        "delta": 91.45185185185173,
+        "ci95": [
+          29.874074074073995,
+          172.37777777777757
+        ],
+        "p": 0.0625,
+        "wins": 5,
+        "losses": 0,
+        "ties": 0
+      },
+      "intra_family_comm_c3_minus_c1": {
+        "status": "TBD",
+        "n": 0,
+        "tasks": [],
+        "delta": null
+      },
+      "cross_family_comm_c4_minus_c2": {
+        "tasks": [
+          "ahc002",
+          "ahc004",
+          "ahc006",
+          "ahc009",
+          "ahc010"
+        ],
+        "left_mean": 2309.0,
+        "right_mean": 2446.985185185185,
+        "n": 5,
+        "delta": -137.98518518518512,
+        "ci95": [
+          -412.28148148148136,
+          116.20000000000009
+        ],
+        "p": 0.625,
+        "wins": 2,
+        "losses": 3,
+        "ties": 0
+      },
+      "total_swarm_gap_c4_minus_c3": {
+        "status": "TBD",
+        "n": 0,
+        "tasks": [],
+        "delta": null
+      },
+      "did_interaction": {
+        "status": "TBD",
+        "n": 0,
+        "tasks": [],
+        "delta": null
+      }
+    },
+    "pool_144call_9agent": {
+      "cross_vs_intra_comm_p2_minus_p1": {
+        "status": "TBD",
+        "n": 0,
+        "tasks": [],
+        "delta": null
+      },
+      "intra_comm_p1_minus_p0": {
+        "status": "TBD",
+        "n": 0,
+        "tasks": [],
+        "delta": null
+      },
+      "cross_comm_p2_minus_p0": {
+        "status": "TBD",
+        "n": 0,
+        "tasks": [],
+        "delta": null
+      }
+    },
+    "per_family_48call_lift": {
+      "deepseek": {
+        "vs_t1_room_winner": {
+          "status": "TBD",
+          "n": 0,
+          "tasks": [],
+          "delta": null
+        },
+        "vs_t0_solo_agent": {
+          "tasks": [
+            "ahc002",
+            "ahc004",
+            "ahc006",
+            "ahc009",
+            "ahc010"
+          ],
+          "left_mean": 2393.2,
+          "right_mean": 2049.266666666667,
+          "n": 5,
+          "delta": 343.93333333333334,
+          "ci95": [
+            119.09999999999995,
+            551.3666666666667
+          ],
+          "p": 0.125,
+          "wins": 4,
+          "losses": 1,
+          "ties": 0
+        }
+      },
+      "kimi": {
+        "vs_t1_room_winner": {
+          "status": "TBD",
+          "n": 0,
+          "tasks": [],
+          "delta": null
+        },
+        "vs_t0_solo_agent": {
+          "tasks": [
+            "ahc002",
+            "ahc004",
+            "ahc006",
+            "ahc009",
+            "ahc010"
+          ],
+          "left_mean": 2309.3,
+          "right_mean": 2347.8,
+          "n": 5,
+          "delta": -38.5,
+          "ci95": [
+            -476.2666666666666,
+            272.2333333333333
+          ],
+          "p": 0.8125,
+          "wins": 3,
+          "losses": 2,
+          "ties": 0
+        }
+      },
+      "glm": {
+        "vs_t1_room_winner": {
+          "status": "TBD",
+          "n": 0,
+          "tasks": [],
+          "delta": null
+        },
+        "vs_t0_solo_agent": {
+          "tasks": [
+            "ahc002",
+            "ahc004",
+            "ahc006",
+            "ahc009",
+            "ahc010"
+          ],
+          "left_mean": 2374.4,
+          "right_mean": 1858.8,
+          "n": 5,
+          "delta": 515.6000000000001,
+          "ci95": [
+            135.8666666666667,
+            971.4666666666668
+          ],
+          "p": 0.0625,
+          "wins": 5,
+          "losses": 0,
+          "ties": 0
+        }
+      }
+    }
+  },
+  "per_task": {
+    "ahc002": {
+      "t0_rooms": {
+        "D3": 2613,
+        "K3": 2613,
+        "G3": 1744
+      },
+      "t0_per_agent": {
+        "D": [
+          2613,
+          1937,
+          2083
+        ],
+        "K": [
+          2613,
+          2593,
+          2401
+        ],
+        "G": [
+          1152,
+          1416,
+          1744
+        ]
+      },
+      "c1_t0_homo": 2323.33,
+      "c2_t0_hetero_27t": 2561.44,
+      "p0_9agent": 2613,
+      "t2_compact_rooms": {
+        "DKG": 2919,
+        "DKG_REP1": 2733
+      },
+      "t2_compact_per_agent": {
+        "DKG": {
+          "deepseek": 2919,
+          "kimi": 2919,
+          "glm": 2919
+        },
+        "DKG_REP1": {
+          "kimi": 2733,
+          "glm": 2733,
+          "deepseek": 2733
+        }
+      },
+      "t2_compact_priv_ac": {
+        "DKG": [
+          100,
+          100
+        ],
+        "DKG_REP1": [
+          100,
+          100
+        ]
+      },
+      "c4_t2_compact": 2826,
+      "hist_full_f3_mean": 2742,
+      "hist_full_dkg": 2733
+    },
+    "ahc006": {
+      "t0_rooms": {
+        "D3": 3486,
+        "K3": 2783,
+        "G3": 3086
+      },
+      "t0_per_agent": {
+        "D": [
+          2684,
+          3486,
+          2996
+        ],
+        "K": [
+          2631,
+          2996,
+          2783
+        ],
+        "G": [
+          3086,
+          2440,
+          2054
+        ]
+      },
+      "c1_t0_homo": 3118.33,
+      "c2_t0_hetero_27t": 3140.44,
+      "p0_9agent": 3486,
+      "t2_compact_rooms": {
+        "DKG": 3218,
+        "DKG_REP1": 2872
+      },
+      "t2_compact_per_agent": {
+        "DKG": {
+          "kimi": 3218,
+          "glm": 3486,
+          "deepseek": 3218
+        },
+        "DKG_REP1": {
+          "glm": 2928,
+          "deepseek": 2872,
+          "kimi": 2928
+        }
+      },
+      "t2_compact_priv_ac": {
+        "DKG": [
+          100,
+          100
+        ],
+        "DKG_REP1": [
+          100,
+          100
+        ]
+      },
+      "c4_t2_compact": 3045,
+      "hist_full_f3_mean": 3233.33,
+      "hist_full_dkg": 3486
+    },
+    "ahc009": {
+      "t0_rooms": {
+        "D3": 3482,
+        "K3": 3482,
+        "G3": 3229
+      },
+      "t0_per_agent": {
+        "D": [
+          2239,
+          3482,
+          3482
+        ],
+        "K": [
+          3482,
+          3025,
+          3482
+        ],
+        "G": [
+          2911,
+          2369,
+          3229
+        ]
+      },
+      "c1_t0_homo": 3397.67,
+      "c2_t0_hetero_27t": 3431.22,
+      "p0_9agent": 3482,
+      "t2_compact_rooms": {
+        "DKG": 2868,
+        "DKG_REP1": 3482
+      },
+      "t2_compact_per_agent": {
+        "DKG": {
+          "glm": 2868,
+          "deepseek": 2868,
+          "kimi": 2868
+        },
+        "DKG_REP1": {
+          "deepseek": 3482,
+          "kimi": 3482,
+          "glm": 3482
+        }
+      },
+      "t2_compact_priv_ac": {
+        "DKG": [
+          100,
+          100
+        ],
+        "DKG_REP1": [
+          100,
+          100
+        ]
+      },
+      "c4_t2_compact": 3175,
+      "hist_full_f3_mean": 3397.67,
+      "hist_full_dkg": 3482
+    },
+    "ahc010": {
+      "t0_rooms": {
+        "D3": 343,
+        "K3": 800,
+        "G3": 829
+      },
+      "t0_per_agent": {
+        "D": [
+          343,
+          -110,
+          -110
+        ],
+        "K": [
+          977,
+          800,
+          887
+        ],
+        "G": [
+          -110,
+          829,
+          -110
+        ]
+      },
+      "c1_t0_homo": 657.33,
+      "c2_t0_hetero_27t": 695.37,
+      "p0_9agent": 343,
+      "t2_compact_rooms": {
+        "DKG": 208,
+        "DKG_REP1": -110
+      },
+      "t2_compact_per_agent": {
+        "DKG": {
+          "deepseek": 208,
+          "kimi": 208,
+          "glm": 208
+        },
+        "DKG_REP1": {
+          "kimi": -110,
+          "glm": 220,
+          "deepseek": 851
+        }
+      },
+      "t2_compact_priv_ac": {
+        "DKG": [
+          100,
+          100
+        ],
+        "DKG_REP1": [
+          67,
+          100
+        ]
+      },
+      "c4_t2_compact": 49,
+      "hist_full_f3_mean": 324.67,
+      "hist_full_dkg": 1211
+    },
+    "ahc004": {
+      "t0_rooms": {
+        "D3": 1865,
+        "K3": 2365,
+        "G3": 2613
+      },
+      "t0_per_agent": {
+        "D": [
+          1688,
+          2061,
+          1865
+        ],
+        "K": [
+          2014,
+          2365,
+          2168
+        ],
+        "G": [
+          2424,
+          2613,
+          1835
+        ]
+      },
+      "c1_t0_homo": 2281,
+      "c2_t0_hetero_27t": 2406.44,
+      "p0_9agent": 2613,
+      "t2_compact_rooms": {
+        "DKG": 2732,
+        "DKG_REP1": 2168
+      },
+      "t2_compact_per_agent": {
+        "DKG": {
+          "kimi": 2679,
+          "glm": 2732,
+          "deepseek": 2613
+        },
+        "DKG_REP1": {
+          "glm": 2168,
+          "deepseek": 2168,
+          "kimi": 2168
+        }
+      },
+      "t2_compact_priv_ac": {
+        "DKG": [
+          100,
+          100
+        ],
+        "DKG_REP1": [
+          100,
+          100
+        ]
+      },
+      "c4_t2_compact": 2450,
+      "hist_full_f3_mean": 2528,
+      "hist_full_dkg": 2873
+    }
+  },
+  "compact_board_truncation_audit": {
+    "total_dropped_rounds": 143,
+    "total_r2plus_rounds": 146,
+    "drop_rate_pct": 97.9,
+    "mean_note_rate_pct": 45.4,
+    "hist_mean_note_rate_pct": 76.2,
+    "mean_xfam_ref_pct": 10.9,
+    "hist_mean_xfam_ref_pct": 45.8,
+    "runs": [
+      {
+        "problem_id": "ahc002",
+        "condition_id": "V3_N3R16_K3_DKG",
+        "elo": 2919,
+        "hist_full_elo": 2733,
+        "note_rate_pct": 47.9,
+        "hist_note_rate_pct": 85.4,
+        "xfam_ref_pct": 24.4,
+        "hist_xfam_ref_pct": 53.3,
+        "secondary_code_dropped_rounds": 15,
+        "r2plus_multi_agent_rounds": 15
+      },
+      {
+        "problem_id": "ahc002",
+        "condition_id": "V3_N3R16_K3_DKG_REP1",
+        "elo": 2733,
+        "hist_full_elo": 2733,
+        "note_rate_pct": 37.5,
+        "hist_note_rate_pct": 85.4,
+        "xfam_ref_pct": 4.4,
+        "hist_xfam_ref_pct": 53.3,
+        "secondary_code_dropped_rounds": 14,
+        "r2plus_multi_agent_rounds": 15
+      },
+      {
+        "problem_id": "ahc006",
+        "condition_id": "V3_N3R16_K3_DKG",
+        "elo": 3218,
+        "hist_full_elo": 3486,
+        "note_rate_pct": 45.8,
+        "hist_note_rate_pct": 72.9,
+        "xfam_ref_pct": 11.1,
+        "hist_xfam_ref_pct": 46.7,
+        "secondary_code_dropped_rounds": 15,
+        "r2plus_multi_agent_rounds": 15
+      },
+      {
+        "problem_id": "ahc006",
+        "condition_id": "V3_N3R16_K3_DKG_REP1",
+        "elo": 2872,
+        "hist_full_elo": 3486,
+        "note_rate_pct": 43.8,
+        "hist_note_rate_pct": 72.9,
+        "xfam_ref_pct": 0.0,
+        "hist_xfam_ref_pct": 46.7,
+        "secondary_code_dropped_rounds": 15,
+        "r2plus_multi_agent_rounds": 15
+      },
+      {
+        "problem_id": "ahc009",
+        "condition_id": "V3_N3R16_K3_DKG",
+        "elo": 2868,
+        "hist_full_elo": 3482,
+        "note_rate_pct": 50.0,
+        "hist_note_rate_pct": 72.9,
+        "xfam_ref_pct": 2.2,
+        "hist_xfam_ref_pct": 40.0,
+        "secondary_code_dropped_rounds": 15,
+        "r2plus_multi_agent_rounds": 15
+      },
+      {
+        "problem_id": "ahc009",
+        "condition_id": "V3_N3R16_K3_DKG_REP1",
+        "elo": 3482,
+        "hist_full_elo": 3482,
+        "note_rate_pct": 41.7,
+        "hist_note_rate_pct": 72.9,
+        "xfam_ref_pct": 11.1,
+        "hist_xfam_ref_pct": 40.0,
+        "secondary_code_dropped_rounds": 15,
+        "r2plus_multi_agent_rounds": 15
+      },
+      {
+        "problem_id": "ahc010",
+        "condition_id": "V3_N3R16_K3_DKG",
+        "elo": 208,
+        "hist_full_elo": 1211,
+        "note_rate_pct": 45.8,
+        "hist_note_rate_pct": 70.8,
+        "xfam_ref_pct": 20.0,
+        "hist_xfam_ref_pct": 40.0,
+        "secondary_code_dropped_rounds": 13,
+        "r2plus_multi_agent_rounds": 14
+      },
+      {
+        "problem_id": "ahc010",
+        "condition_id": "V3_N3R16_K3_DKG_REP1",
+        "elo": -110,
+        "hist_full_elo": 1211,
+        "note_rate_pct": 45.8,
+        "hist_note_rate_pct": 70.8,
+        "xfam_ref_pct": 13.3,
+        "hist_xfam_ref_pct": 40.0,
+        "secondary_code_dropped_rounds": 13,
+        "r2plus_multi_agent_rounds": 14
+      },
+      {
+        "problem_id": "ahc004",
+        "condition_id": "V3_N3R16_K3_DKG",
+        "elo": 2732,
+        "hist_full_elo": 2873,
+        "note_rate_pct": 52.1,
+        "hist_note_rate_pct": 79.2,
+        "xfam_ref_pct": 4.4,
+        "hist_xfam_ref_pct": 48.9,
+        "secondary_code_dropped_rounds": 14,
+        "r2plus_multi_agent_rounds": 14
+      },
+      {
+        "problem_id": "ahc004",
+        "condition_id": "V3_N3R16_K3_DKG_REP1",
+        "elo": 2168,
+        "hist_full_elo": 2873,
+        "note_rate_pct": 43.8,
+        "hist_note_rate_pct": 79.2,
+        "xfam_ref_pct": 17.8,
+        "hist_xfam_ref_pct": 48.9,
+        "secondary_code_dropped_rounds": 14,
+        "r2plus_multi_agent_rounds": 14
+      }
+    ]
+  },
+  "runtime_token_audit": {
+    "deepseek": {
+      "n_calls": 400,
+      "stop_count": 379,
+      "stop_median_tokens": 30683,
+      "stop_p95_tokens": 52256,
+      "length_truncated_count": 21,
+      "length_truncated_pub_ac": 0,
+      "median_latency_s": 112.9,
+      "total_usd": 18.44
+    },
+    "glm": {
+      "n_calls": 400,
+      "stop_count": 364,
+      "stop_median_tokens": 14371,
+      "stop_p95_tokens": 76914,
+      "length_truncated_count": 36,
+      "length_truncated_pub_ac": 0,
+      "median_latency_s": 69.6,
+      "total_usd": 6.97
+    },
+    "kimi": {
+      "n_calls": 400,
+      "stop_count": 400,
+      "stop_median_tokens": 12643,
+      "stop_p95_tokens": 18919,
+      "length_truncated_count": 0,
+      "length_truncated_pub_ac": 0,
+      "median_latency_s": 90.3,
+      "total_usd": 57.05
+    }
+  }
+}

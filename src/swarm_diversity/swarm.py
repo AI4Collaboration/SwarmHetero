@@ -312,7 +312,7 @@ def effective_channel_count(feature_bags: Sequence[Counter[str] | dict[str, int]
 # --------------------------------------------------------------------------- #
 SWARM_PROTOCOL_ADDON = """
 === SHARED SWARM ROOM ===
-You are Agent {agent_idx} in a group of {n_agents} autonomous peers (Agent 0 to Agent {max_idx}) working on this problem over {total_rounds} rounds in a shared room.
+You are one of {n_agents} autonomous peers (Agent 0 to Agent {max_idx}) working on this problem over {total_rounds} rounds in a shared room.
 There are no assigned roles, no hierarchy, and no rules about how to organize — communicate and collaborate however you see fit.
 - Any complete fenced solution code block you include is automatically evaluated on dev and its verified score/feedback is posted to the shared room for everyone to see.
 - Anything you write outside code blocks is posted as a room message for all peers to read next round.
@@ -362,7 +362,7 @@ def render_blackboard(
     max_top_solutions: int = 6, max_full_code_blocks: int = 3, max_recent_notes: int = 16,
     max_code_chars: int = 24000, max_note_chars: int = 1200, higher_is_better: bool = True,
     rank_key_fn: Callable[[dict[str, Any]], Any] | None = None,
-    code_budget: int | None = None,
+    dedup_notes: bool = True,
 ) -> str:
     if not entries:
         return "=== SHARED ROOM (Round 1 — Empty) ===\nNo messages or verified submissions yet."
@@ -405,24 +405,15 @@ def render_blackboard(
                 blocks.append(f"```cython\n{cy[:max_code_chars]}" + ("\n# ... [truncated]" if len(cy) > max_code_chars else "") + "\n```")
             ct = e["code"]
             blocks.append(f"```{code_lang}\n{ct[:max_code_chars]}" + ("\n# ... [truncated]" if len(ct) > max_code_chars else "") + "\n```")
-            block = "\n".join(blocks)
-            # Keep the best code at the original per-block limit. Only include
-            # secondary solutions if they fit whole, otherwise retain the score.
-            if code_budget is not None:
-                if full_n and len(block) > code_budget:
-                    parts.append(hdr)
-                    continue
-                code_budget -= len(block)
             shown_sets.append((ri, ls))
             full_n += 1
-            parts.append(block)
+            parts.append("\n".join(blocks))
 
     vis = [e for e in entries if e.get("board_note") or (e.get("code") and not e.get(valid_key))]
     if vis:
         parts.append("\n--- Recent Room Activity ---")
         recent = vis[-max_recent_notes:]
-        if code_budget is not None:
-            # Keep the newest occurrence of identical updates by the same author.
+        if dedup_notes:
             seen = set()
             unique = []
             for e in reversed(recent):
@@ -679,27 +670,25 @@ class OpenEndedAdapter:
                 for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals))]
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
-        sv, ssc = False, 0.0
-        seen: dict[str, tuple[bool, float]] = {}
-        if best and best.get("dev_valid") and best.get("code"):
-            sv, _, raw_s, _, _ = await self._eval(best["code"], True)
-            ssc = raw_s if (sv and math.isfinite(raw_s)) else 0.0
-            seen[best["code"]] = (sv, ssc)
+        agent_bests = best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)
+        unique_codes = list(dict.fromkeys(
+            c for s in (best, *agent_bests) if s and s.get(self.valid_key) and (c := s.get("code"))
+        ))
+        evals = await asyncio.gather(*(self._eval(c, True) for c in unique_codes))
+        seen: dict[str, tuple[bool, float]] = {
+            c: (bool(r[0]), float(r[2]) if (r[0] and math.isfinite(r[2])) else 0.0)
+            for c, r in zip(unique_codes, evals)
+        }
+        sv, ssc = seen[best["code"]] if (best and best.get("code") in seen) else (False, 0.0)
         per_agent = []
-        for a, ba in enumerate(best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)):
+        for a, ba in enumerate(agent_bests):
             if ba is None:
                 per_agent.append({
                     "agent_idx": a, "model": cond.roster[a], "dev_valid": False,
                     "dev_score": None, "round_idx": -1, "ood_valid": False, "ood_score": 0.0,
                 })
                 continue
-            code = ba["code"]
-            if code in seen:
-                av, asc = seen[code]
-            else:
-                av, _, raw_a, _, _ = await self._eval(code, True)
-                asc = raw_a if (av and math.isfinite(raw_a)) else 0.0
-                seen[code] = (av, asc)
+            av, asc = seen[ba["code"]]
             per_agent.append({
                 "agent_idx": a, "model": ba.get("model_short_id") or cond.roster[a], "dev_valid": True,
                 "dev_score": float(ba["dev_score"]), "round_idx": int(ba["round_idx"]),
@@ -718,20 +707,25 @@ class OpenEndedAdapter:
         }
 
 
-def compact_board(entries: Sequence[dict], adapter: BenchmarkAdapter, n: int) -> str:
-    """Identical prefix for all peers, with up to two recent notes per agent."""
+def render_shared_board(entries: Sequence[dict], adapter: BenchmarkAdapter, n: int) -> str:
+    """KV-cache-friendly shared board keeping all top 3 distinct solutions and full peer notes."""
     return render_blackboard(
         entries, -1, adapter.score_key, adapter.valid_key, adapter.code_lang,
-        max_top_solutions=max(2, min(n, 6)), max_recent_notes=2 * n,
-        max_note_chars=320, code_budget=18000, rank_key_fn=adapter.rank_key,
+        max_top_solutions=2 if n == 1 else max(3, min(n, 6)),
+        max_full_code_blocks=3,
+        max_recent_notes=max(12, 2 * n),
+        max_note_chars=1200,
+        higher_is_better=adapter.higher_is_better,
+        rank_key_fn=adapter.rank_key,
+        dedup_notes=True,
     )
 
 
 async def run_swarm(
     client: OpenRouterClient, cond: ConditionSpec, adapter: BenchmarkAdapter, *,
-    journal: RunJournal | None = None, compact: bool = False, transport_retries: int = 0,
+    journal: RunJournal | None = None, transport_retries: int = 0,
 ) -> dict[str, Any]:
-    """Unified multi-round self-organizing blackboard swarm engine for ADRS, AlphaEvolve, AlgoTune, and ALE-Bench."""
+    """Unified multi-round self-organizing blackboard swarm engine."""
     t0 = time.perf_counter()
     header = adapter.task_header()
     n_agents, temps, postures = len(cond.roster), cond.get_temperatures(), cond.get_prompt_postures()
@@ -740,28 +734,15 @@ async def run_swarm(
     for step in board:
         own[step["agent_idx"]].append(step)
     shared = cond.mode == "blackboard"
-    systems = []
-    for a, posture in enumerate(postures):
-        if compact:
-            instructions = (
-                f"Collaborate freely with {n_agents} peers (including you) via the anonymous board. "
-                "No assigned roles. Text outside code is shared next round; keep notes short."
-                if shared else "Work independently. Only your own previous results are visible."
-            )
-            instructions = (
-                f"\n{cond.rounds} rounds. {instructions} Submit complete fenced code first for dev evaluation. "
-                "No tool calls. Keep reasoning concise."
-            )
-            # Place per-agent posture AFTER shared system+instructions to maximize KV prefix reuse.
-            systems.append(adapter.system_prompt + instructions + (PROMPT_POSTURES[posture] if posture else ""))
-            continue
-        if shared:
-            instructions = SWARM_PROTOCOL_ADDON.format(
-                agent_idx=a, n_agents=n_agents, max_idx=n_agents - 1, total_rounds=cond.rounds
-            )
-        else:
-            instructions = INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
-        systems.append(adapter.system_prompt + (PROMPT_POSTURES[posture] if posture else "") + instructions)
+    base_instructions = (
+        SWARM_PROTOCOL_ADDON.format(n_agents=n_agents, max_idx=n_agents - 1, total_rounds=cond.rounds)
+        if shared else INDEPENDENT_PROTOCOL_ADDON.format(total_rounds=cond.rounds)
+    )
+    # Keep per-agent posture AFTER shared system+instructions to maximize KV-prefix cache hits.
+    systems = [
+        adapter.system_prompt + base_instructions + (PROMPT_POSTURES[p] if p else "")
+        for p in postures
+    ]
 
     async def request(r: int, a: int, prompt: str) -> LLMResponse:
         if a in replies:
@@ -779,35 +760,18 @@ async def run_swarm(
     for r_idx in range(len(board) // n_agents + 1, cond.rounds + 1):
         r_models = [cond.model_for(r_idx, a) for a in range(n_agents)]
         prompts = []
-        common = compact_board(board, adapter, n_agents) if compact and shared else None
+        common = render_shared_board(board, adapter, n_agents) if shared else None
         for a in range(n_agents):
-            if compact:
-                view = common if common is not None else compact_board(own[a], adapter, 1)
-                if own[a] and own[a][-1].get("code") and not own[a][-1].get(adapter.valid_key):
-                    view += f"\nYour last submission failed: {own[a][-1].get('error', '')[:320]}"
-            elif shared:
-                view = render_blackboard(
-                    board, a, adapter.score_key, adapter.valid_key, adapter.code_lang,
-                    max_top_solutions=2 if n_agents == 1 else min(n_agents, 6),
-                    max_recent_notes=max(12, 2 * n_agents), higher_is_better=adapter.higher_is_better,
-                    rank_key_fn=adapter.rank_key,
+            view = common if common is not None else render_shared_board(own[a], adapter, 1)
+            tail = ""
+            if own[a] and own[a][-1].get("code") and not own[a][-1].get(adapter.valid_key):
+                tail += (
+                    f"\n\n--- Your Last Submission (Round {own[a][-1]['round_idx']} Failed) ---\n"
+                    f"Error: {str(own[a][-1].get('error', ''))[:320]}"
                 )
-            else:
-                view = render_blackboard(
-                    own[a], a, adapter.score_key, adapter.valid_key, adapter.code_lang,
-                    max_top_solutions=2, max_recent_notes=12, higher_is_better=adapter.higher_is_better,
-                    rank_key_fn=adapter.rank_key,
-                )
-            if n_agents == 1 and board:
-                le = board[-1]
-                view += (
-                    f"\n\n--- Immediately Preceding Turn (Round {le['round_idx']}) ---\n"
-                    f"Status: {'VALID' if le.get(adapter.valid_key) else 'FAIL'} | "
-                    f"{adapter.score_key}={le.get(adapter.score_key, 0):.5g}"
-                    + (f" | {le['summary_line']}" if le.get("summary_line") else "")
-                    + (f" | error={le.get('error', '')[:200]}" if le.get("error") else "")
-                )
-            prompts.append(f"{header}\n\n{view}\n\nRound {r_idx}/{cond.rounds} — Agent {a}: Make your contribution now{adapter.turn_suffix()}.")
+            if shared:
+                tail += f"\n\nYou are Agent {a} (of {n_agents}: Agent 0 to Agent {n_agents - 1})."
+            prompts.append(f"{header}\n\n{view}{tail}\n\nRound {r_idx}/{cond.rounds} — Agent {a}: Make your contribution now{adapter.turn_suffix()}.")
 
         if callable(eval_one_fn):
             # Stream-pipeline: evaluate each agent immediately when its LLM call returns
@@ -864,7 +828,7 @@ async def run_swarm(
     )
     rec = await adapter.finalize(cond, board, best, emergent, time.perf_counter() - t0)
     rec["wall_time_s"] = time.perf_counter() - t0
-    rec["context"] = "compact" if compact else "full"
+    rec["context"] = "shared_full"
     if cond.temperatures:
         rec["temperatures"] = list(temps)
     if cond.prompt_postures:

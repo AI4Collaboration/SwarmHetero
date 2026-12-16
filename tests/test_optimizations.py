@@ -32,11 +32,11 @@ from swarm_diversity.swarm import (
     OpenEndedAdapter,
     _cosine_bag,
     _near_duplicate,
-    compact_board,
     compute_emergent_swarm_metrics,
     effective_channel_count,
     extract_ast_features,
     extract_cpp_features,
+    render_shared_board,
     run_swarm,
 )
 
@@ -310,7 +310,7 @@ class PipelineAndCacheTests(unittest.IsolatedAsyncioTestCase):
             return True, 2.0, 2.0, 0.08, ""
 
         ad = OpenEndedAdapter("syn", "t", "d", "h", "sys", "x", slow_eval)
-        rec = await run_swarm(_Client(), cond, ad, compact=True)
+        rec = await run_swarm(_Client(), cond, ad)
         self.assertEqual(len(eval_calls), 2)
         self.assertEqual([s["agent_idx"] for s in rec["steps"]], [0, 1, 2])
         self.assertEqual(rec["steps"][0]["cached_tokens"], 60)
@@ -339,8 +339,8 @@ class PipelineAndCacheTests(unittest.IsolatedAsyncioTestCase):
         ad = OpenEndedAdapter("syn", "t", "d", "h", "sys", "x", lambda *a: (True, 1.0, 1.0, 0.0, ""))
         e1 = [{"agent_idx": 0, "round_idx": 1, "code": "x = " + "1" * 500, "dev_valid": True, "dev_score": 10.0, "board_note": "r1"}]
         e2 = [*e1, {"agent_idx": 1, "round_idx": 2, "code": "x = 2", "dev_valid": False, "dev_score": 0.0, "board_note": "r2 fail", "error": "boom"}]
-        b1 = compact_board(e1, ad, 3)
-        b2 = compact_board(e2, ad, 3)
+        b1 = render_shared_board(e1, ad, 3)
+        b2 = render_shared_board(e2, ad, 3)
         self.assertLess(b1.index("Verified Code in Room"), b1.index("Recent Room Activity"))
         # Entire verified-code block stays byte-identical at the start of b1 and b2!
         prefix_end = b1.index("\n--- Recent Room Activity ---")
@@ -354,7 +354,7 @@ class PipelineAndCacheTests(unittest.IsolatedAsyncioTestCase):
             with gzip.open(p, "wt") as f:
                 f.write(json.dumps(dict(condition_id=cid, task_name="t1", steps=steps)) + "\n")
             self.assertEqual(len(_load_run_summaries(p)), 1)
-            st = Study("adrs", "v3_n3", "out", ["t1", "t2"], [cid])
+            st = Study("adrs", "smoke", "out", ["t1", "t2"], [cid])
             self.assertEqual(plan(st, Path(td), "p1").pending, [("t2", cid)])
             # Overwrite with 2 completed records (new size/mtime -> must invalidate immediately!)
             with gzip.open(p, "wt") as f:

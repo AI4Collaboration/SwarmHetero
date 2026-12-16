@@ -35,15 +35,14 @@ def select(args) -> list[Study]:
     tasks = list(dict.fromkeys(args.tasks or default[bm]))
     if unknown := set(tasks) - set(TASKS[bm]):
         raise ValueError(f"Unknown tasks for {bm}: {sorted(unknown)}")
-    suite = args.suite or "v3_n3"
+    suite = args.suite or "v3_n3_r16"
     conditions = list(dict.fromkeys(args.conditions or SUITE_ID_MAP[suite]))
     return [Study(bm, suite, f"{bm}_{suite}", tasks, conditions)]
 
 
 def preview(plans: list[Plan], dry_run: bool) -> int:
     label = "DRY-RUN" if dry_run else "EXECUTE"
-    total = 0
-    calls = 0
+    total = calls = 0
     for p in plans:
         print(f"[{label}] {p.directory.name}: {len(p.pending)} pending runs, {p.calls:,} calls, "
               f"{p.saved} checkpointed slots, {p.flagged} flagged runs")
@@ -57,29 +56,26 @@ def dispatch(args):
     root = args.results_dir or REPO_ROOT / "runs" / f"r{args.repeat_id}"
     if args.merge:
         if root.resolve() == RESULTS_DIR.resolve():
-            raise ValueError("Published archives are read-only; merge a separate results root")
-        datasets = studies("all", TASKS) + studies("three_axis", TASKS) + studies("decomp_full", TASKS)
+            raise ValueError("Published summaries are read-only; merge a separate results root")
+        datasets = studies("three_axis", TASKS) + studies("decomp_full", TASKS)
         for directory, key in dict.fromkeys((root / s.name, s.task_key) for s in datasets):
-            if not directory.exists() and not any(root.glob(directory.name + "_c*")) and not (
-                directory.name == "v3_openended_n18" and any(root.glob("v3_*_n18"))
-            ):
+            if not directory.exists():
                 continue
             with acquire_runner_lock(directory, "merge"):
                 print(f"{directory}: {consolidate(directory, key)} records")
         return
 
     chosen = select(args)
-    protocol = protocol_id(args.context, args.max_output_tokens, args.repeat_id)
-    legacy = not (args.benchmark or args.results_dir or args.repeat_id or args.preset in FOCUSED)
+    protocol = protocol_id(args.max_output_tokens, args.repeat_id)
     targets = [(s, args.out_dir or root / s.name) for s in chosen]
     if any(directory.resolve().is_relative_to(RESULTS_DIR.resolve()) for _, directory in targets):
-        raise ValueError("Choose a run directory outside the published results/ archive")
-    print(f"Protocol {protocol[:12]} | board={args.context} | output={args.out_dir or root}")
+        raise ValueError("Choose a run directory outside the published results/ directory")
+    print(f"Protocol {protocol[:12]} | board=shared_full | output={args.out_dir or root}")
     with ExitStack() as locks:
         if args.execute:
             for directory in sorted({directory for _, directory in targets}):
                 locks.enter_context(acquire_runner_lock(directory, "run"))
-        plans = [plan(s, d, protocol, archive=legacy, repair=args.repair) for s, d in targets]
+        plans = [plan(s, d, protocol, repair=args.repair) for s, d in targets]
         pending = preview(plans, not args.execute)
         if not args.execute:
             return
@@ -91,8 +87,6 @@ def dispatch(args):
                 raise ValueError(f"Run bash scripts/setup_env.sh before execution: {exc}") from exc
             asyncio.run(execute(plans, args, protocol))
         else:
-            # A stop between committing a result and packing the archive
-            # requires only local I/O, even on a host with no API credentials.
             for p in plans:
                 if (p.directory / ".records").is_dir():
                     consolidate(p.directory, p.study.task_key)
@@ -105,21 +99,24 @@ def dispatch(args):
 
 
 def verify_repo() -> None:
-    files = ("README.md", "docs/GUIDE.md", "results/v3_analysis/v3_report.md",
-             "results/v3_analysis/v3_iso_report.md", ".cursor/Dockerfile",
-             ".cursor/environment.json", "scripts/setup_env.sh", "pyproject.toml")
+    files = (
+        "README.md", "docs/GUIDE.md",
+        "results/v3_analysis/offline_decomposition_report.md",
+        "results/poc_ale5/poc_report.md",
+        ".cursor/Dockerfile", ".cursor/environment.json",
+        "scripts/setup_env.sh", "pyproject.toml",
+    )
     for rel in files:
         path = REPO_ROOT / rel
         if not path.is_file():
             raise ValueError(f"Missing file: {rel}")
         if path.suffix == ".md":
-            # Match both the image and the outer PDF in [![alt](figure.png)](figure.pdf).
-            for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
+            for link in re.findall(r"\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
                 target = link.strip().split("#")[0]
                 if target and not target.startswith(("http://", "https://", "mailto:")):
                     if not (path.parent / target).exists():
                         raise ValueError(f"Broken link in {rel}: {target}")
-    if "$schema" in json.loads((REPO_ROOT / ".cursor/environment.json").read_text()):
+    if "$schema" in json.loads((REPO_ROOT / ".cursor/environment.json").read_text(encoding="utf-8")):
         raise ValueError(".cursor/environment.json must not include $schema")
     print("Local document links and environment files verified.")
 
@@ -129,10 +126,10 @@ def parse_args(argv=None):
     action = ap.add_mutually_exclusive_group()
     action.add_argument("--dry-run", action="store_true", help="Read-only preview (default)")
     action.add_argument("--execute", action="store_true", help="Send paid requests; requires an explicit cap")
-    action.add_argument("--merge", action="store_true", help="Consolidate local shards only")
+    action.add_argument("--merge", action="store_true", help="Consolidate local records only")
     action.add_argument("--verify", action="store_true")
     target = ap.add_mutually_exclusive_group()
-    target.add_argument("--preset", choices=sorted(FOCUSED | {"smoke", "wave2", "core", "scaling", "iso", "all"}))
+    target.add_argument("--preset", choices=sorted(FOCUSED | {"smoke"}))
     target.add_argument("--benchmark", choices=TASKS)
     ap.add_argument("--benchmarks", nargs="+", choices=TASKS)
     ap.add_argument("--suite", choices=sorted(SUITE_ID_MAP))
@@ -140,9 +137,8 @@ def parse_args(argv=None):
     ap.add_argument("--conditions", nargs="+", choices=CONDITIONS_BY_ID)
     ap.add_argument("--tasks", nargs="+")
     ap.add_argument("--out-dir", type=Path, help="Direct benchmark output directory")
-    ap.add_argument("--results-dir", type=Path, help="Separate results root (ignore published coverage)")
+    ap.add_argument("--results-dir", type=Path, help="Separate results root")
     ap.add_argument("--repeat-id", type=int, default=0)
-    ap.add_argument("--context", choices=["compact", "full"], default="compact")
     ap.add_argument("--concurrency", type=int, default=os.environ.get("SWARM_MAX_CONCURRENCY", "96"))
     ap.add_argument("--run-workers", type=int, default=32)
     ap.add_argument("--slot-retries", "--max-run-retries", type=int, default=0,
@@ -153,7 +149,7 @@ def parse_args(argv=None):
     ap.add_argument("--max-calls", type=int, help="Hard cap on completion POSTs, including retries")
     ap.add_argument("--max-output-tokens", type=int, help="Per-reply ceiling including reasoning")
     ap.add_argument("--skip-preflight", action="store_true")
-    ap.add_argument("--repair", action="store_true", help="Also schedule flagged archive runs")
+    ap.add_argument("--repair", action="store_true", help="Also schedule flagged runs")
     args = ap.parse_args(argv)
     if args.execute and args.max_usd is None and args.max_calls is None:
         ap.error("Supply --max-usd or --max-calls with --execute")
@@ -172,7 +168,7 @@ def parse_args(argv=None):
     if min(args.slot_retries, args.cpu_core, args.repeat_id, args.max_calls or 0) < 0:
         ap.error("Retry, core index, repeat ID and call budget cannot be negative")
     if not args.benchmark:
-        args.preset = args.preset or "screen"
+        args.preset = args.preset or "decomp"
     return args
 
 

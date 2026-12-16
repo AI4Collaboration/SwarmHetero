@@ -17,7 +17,6 @@ fi
 extras=()
 if [[ "${INSTALL_ALGOTUNE:-0}" == 1 ]]; then extras+=(algotune); fi
 if [[ "${INSTALL_ADRS:-0}" == 1 ]]; then extras+=(adrs); fi
-if [[ "${INSTALL_PLOTS:-0}" == 1 ]]; then extras+=(plots); fi
 target=.
 if (( ${#extras[@]} )); then target=".[$(IFS=,; echo "${extras[*]}")]"; fi
 uv pip install --python .venv/bin/python -e "$target"

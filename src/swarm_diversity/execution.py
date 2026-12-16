@@ -96,8 +96,7 @@ async def run_all_plans(plans: list[Plan], client, evaluators, args, protocol):
             adapter = await evaluators.adapter(bm, task)
             try:
                 record = await run_swarm(
-                    client, cond, adapter, journal=journal,
-                    compact=args.context == "compact", transport_retries=args.slot_retries,
+                    client, cond, adapter, journal=journal, transport_retries=args.slot_retries,
                 )
             except Exception as exc:
                 print(f"[STOP] {bm} {task} {cid}: {type(exc).__name__}", file=sys.stderr)

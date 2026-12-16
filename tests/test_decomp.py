@@ -30,9 +30,10 @@ def _write(root: Path, directory: str, records: list[dict]) -> None:
 
 class DecompPresetAndAnalysisTests(unittest.TestCase):
     def test_live_prices_and_decomp_presets(self):
-        self.assertEqual((MODELS["deepseek"].input_usd_per_m, MODELS["deepseek"].output_usd_per_m), (0.30, 1.20))
-        self.assertEqual((MODELS["kimi"].input_usd_per_m, MODELS["kimi"].output_usd_per_m), (2.00, 10.00))
-        self.assertEqual((MODELS["glm"].input_usd_per_m, MODELS["glm"].output_usd_per_m), (0.15, 0.50))
+        self.assertEqual((MODELS["deepseek"].input_usd_per_m, MODELS["deepseek"].output_usd_per_m, MODELS["deepseek"].max_tokens), (0.30, 1.20, 65536))
+        self.assertEqual((MODELS["kimi"].input_usd_per_m, MODELS["kimi"].output_usd_per_m, MODELS["kimi"].max_tokens), (2.00, 10.00, 65536))
+        self.assertEqual((MODELS["glm"].input_usd_per_m, MODELS["glm"].output_usd_per_m, MODELS["glm"].max_tokens), (0.15, 0.50, 65536))
+        self.assertEqual(set(MODELS), {"deepseek", "kimi", "glm"})
 
         def slots(preset: str, bms=PRIMARY_FOCUSED_BENCHMARKS):
             return {

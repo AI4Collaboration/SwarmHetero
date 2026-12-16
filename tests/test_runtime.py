@@ -25,8 +25,8 @@ from swarm_diversity.config import CONDITIONS_BY_ID
 from swarm_diversity.plan import Study, consolidate, plan, studies
 from swarm_diversity.progress import RunJournal
 from swarm_diversity.swarm import (
-    OpenEndedAdapter, candidate_env, compact_board, iter_jsonl_records,
-    run_swarm, write_deterministic_gz,
+    OpenEndedAdapter, candidate_env, iter_jsonl_records,
+    render_shared_board, run_swarm, write_deterministic_gz,
 )
 
 
@@ -51,7 +51,7 @@ class RuntimeTests(unittest.TestCase):
             initial = subprocess.check_output(cmd, cwd=repo, text=True)
             self.assertIn("12 calls, 0 checkpointed slots", initial)
             journal = RunJournal(directory, "adrs_cloudcast", CONDITIONS_BY_ID["V3_N3_K3_DKG"],
-                                 run.protocol_id("compact", None, 0))
+                                 run.protocol_id(None, 0))
             journal.reply(1, 0, response("deepseek"))
             self.assertIn("11 calls, 1 checkpointed slots", subprocess.check_output(cmd, cwd=repo, text=True))
             steps = [dict(agent_idx=i % 3, round_idx=i // 3 + 1, finish_reason="stop") for i in range(12)]
@@ -65,14 +65,13 @@ class RuntimeTests(unittest.TestCase):
                 patch("swarm_diversity.benchmarks.algotune.build_or_load_dataset_cache") as build, \
                 redirect_stdout(io.StringIO()) as stream:
             run.dispatch(run.parse_args(["--benchmark", "algotune", "--dry-run", "--tasks", "set_cover",
-                                         "--out-dir", tmp]))
-            for preset in ("screen", "controls_prompt", "controls_decode", "combined", "focus", "three_axis", "communication"):
+                                         "--suite", "smoke", "--out-dir", tmp]))
+            for preset in ("decomp", "decomp_full", "screen", "controls_prompt", "controls_decode", "combined", "focus", "three_axis", "communication"):
                 run.dispatch(run.parse_args(["--preset", preset, "--results-dir", tmp]))
             self.assertFalse(list(Path(tmp).iterdir()))
             build.assert_not_called()
             client.assert_not_called()
-            # Default RQ2 task pool is AlphaEvolve-16 + ALE-Bench-8 = 24 tasks at N=3, R=16 (48 calls/run).
-            for count in ("84", "11,520", "10,368", "6,912", "3,456", "28,800", "43,776", "9,216"):
+            for count in ("24", "5,760", "10,368", "11,520", "6,912", "3,456", "28,800", "43,776", "9,216"):
                 self.assertIn(f"| {count} LLM calls", stream.getvalue())
 
     def test_stages_are_strict_supersets_with_identical_assignments(self):
@@ -123,17 +122,19 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     run.parse_args(flags)
 
-    def test_archive_flags_partial_runs_shards_and_corruption(self):
+    def test_archive_flags_partial_runs_and_corruption(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "out"
             cid = "V3_N3_K3_DKG"
-            study = Study("adrs", "v3_n3", "out", ["a", "b", "c"], [cid])
+            study = Study("adrs", "smoke", "out", ["a", "b", "c"], [cid])
             steps = [dict(agent_idx=i % 3, round_idx=i // 3 + 1, finish_reason="stop") for i in range(12)]
             a = dict(condition_id=cid, task_name="a", steps=steps)
             b = dict(a, task_name="b", steps=[dict(steps[0], finish_reason="http_error", error="HTTP 401"), *steps[1:]])
             c = dict(a, task_name="c", steps=steps[:2])
             write_deterministic_gz(directory / "runs.jsonl.gz", [b, c])
-            write_deterministic_gz(Path(tmp) / "out_c5" / "runs.jsonl.gz", [a])
+            rec_dir = directory / ".records"
+            rec_dir.mkdir()
+            (rec_dir / "a.json").write_text(json.dumps(a))
             p = plan(study, directory, "abc")
             self.assertEqual((p.pending, p.calls, p.flagged), ([("c", cid)], 12, 1))
             self.assertEqual(plan(study, directory, "abc", repair=True).calls, 24)
@@ -147,7 +148,7 @@ class RuntimeTests(unittest.TestCase):
         condition = CONDITIONS_BY_ID[cid]
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            study = Study("adrs", "v3_n3", "out", ["toy"], [cid])
+            study = Study("adrs", "smoke", "out", ["toy"], [cid])
             journal = RunJournal(directory, "toy", condition, "abc")
             client = AsyncMock()
             client.complete.side_effect = [
@@ -155,7 +156,7 @@ class RuntimeTests(unittest.TestCase):
                 response("deepseek"), BudgetExceededError(), response("glm"),
             ]
             with self.assertRaises(BudgetExceededError):
-                asyncio.run(run_swarm(client, condition, adapter(), journal=journal, compact=True))
+                asyncio.run(run_swarm(client, condition, adapter(), journal=journal))
             p = plan(study, directory, "abc")
             self.assertEqual((p.calls, p.saved), (7, 5))
             self.assertNotIn("not for disk", "".join(f.read_text() for f in journal.path.glob("*.json")))
@@ -163,7 +164,7 @@ class RuntimeTests(unittest.TestCase):
                 plan(study, directory, "wrong")
             client = AsyncMock()
             client.complete.side_effect = lambda model, *args, **kwargs: response(model)
-            record = asyncio.run(run_swarm(client, condition, adapter(), journal=journal, compact=True))
+            record = asyncio.run(run_swarm(client, condition, adapter(), journal=journal))
             self.assertEqual(client.complete.await_count, 7)
             self.assertEqual(client.complete.await_args_list[0].args[0], "kimi")
             self.assertEqual((record["total_calls"], record["sealed_score"]), (12, 1.0))
@@ -183,20 +184,24 @@ class RuntimeTests(unittest.TestCase):
         client.complete.side_effect = lambda model, *args, **kw: replace(
             response(model), content=f"```python\nx = '{model}'\n```"
         )
-        asyncio.run(run_swarm(client, cond, adapter(), compact=True))
+        asyncio.run(run_swarm(client, cond, adapter()))
         for call in client.complete.await_args_list[3:]:
             self.assertIn(call.args[0], call.args[2])
             for other in set(cond.roster) - {call.args[0]}:
                 self.assertNotIn(other, call.args[2])
 
-    def test_board_keeps_leader_and_limits_secondary_context(self):
-        entries = [dict(agent_idx=i, round_idx=1, code=f"solution{i}" + str(i) * 17000,
-                        dev_valid=True, dev_score=3-i, board_note="note" * 500) for i in range(3)]
-        board = compact_board(entries, adapter(), 3)
-        self.assertIn(entries[0]["code"], board)
-        self.assertNotIn("solution1", board)
-        self.assertIn("Agent 2", board)
-        self.assertLess(len(board), 19000)
+    def test_shared_board_keeps_all_top_three_distinct_solutions_and_full_notes(self):
+        entries = [
+            dict(agent_idx=i, round_idx=1,
+                 code=f"solution{i}\n" + "\n".join(f"v{i}_{k} = {k}" for k in range(1200)),
+                 dev_valid=True, dev_score=3 - i, board_note=f"note{i} " + "x" * 900)
+            for i in range(3)
+        ]
+        board = render_shared_board(entries, adapter(), 3)
+        for i in range(3):
+            self.assertIn(f"solution{i}", board)
+            self.assertIn(f"note{i} " + "x" * 900, board)
+        self.assertNotIn("(you)", board)
 
     def test_worker_env_does_not_inherit_credentials(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy", "MY_SECRET": "dummy", "HTTP_PROXY": "dummy"}):
@@ -293,6 +298,19 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(exception):
                 await client.complete("deepseek", "s", "u")
             self.assertEqual(client.stats()["attempts"], 1)
+
+    async def test_sse_token_stall_watchdog_aborts_keepalive_hang(self):
+        class _StalledStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(5):
+                    yield b": keep-alive\n\n"
+                    await asyncio.sleep(0.03)
+
+        client = await self.setup_client(lambda request: httpx.Response(200, stream=_StalledStream()), stall_s=0.05)
+        client._disable_stream = False
+        reply = await client.complete("glm", "s", "u", max_retries=0)
+        self.assertEqual(reply.finish_reason, "error")
+        self.assertIn("stalled", reply.error)
 
 
 if __name__ == "__main__":

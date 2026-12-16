@@ -1,4 +1,4 @@
-"""One source of truth for previews, execution, and recovery of old CPU shards."""
+"""Standard-library study planner, protocol versioning, and atomic archive consolidation."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from pathlib import Path
 
 from swarm_diversity.archive import (
     count_transport_errors, decode_json, encode_record, index_merged, iter_jsonl_records,
-    load_summaries, run_status, summary, write_archive,
+    load_summaries, summary, write_archive,
 )
-from swarm_diversity.protocol import resolve_chat_completions_url, resolve_model_id
 from swarm_diversity.config import (
-    ADRS_4_TASKS, ALPHAEVOLVE_16_TASKS, ALE_25_FAST_TASKS, ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, CONDITIONS_BY_ID,
-    MODELS, PROMPT_POSTURES, RESULTS_DIR, SUITE_ID_MAP, TASKS_BY_NAME,
+    ADRS_4_TASKS, ALE_25_FAST_TASKS, ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, ALPHAEVOLVE_16_TASKS,
+    CONDITIONS_BY_ID, MODELS, PROMPT_POSTURES, SUITE_ID_MAP, TASKS_BY_NAME,
 )
 from swarm_diversity.progress import RunJournal, digest
+from swarm_diversity.protocol import resolve_chat_completions_url, resolve_model_id
 
 TASKS = {
     "adrs": ADRS_4_TASKS, "alphaevolve": ALPHAEVOLVE_16_TASKS,
@@ -26,15 +26,18 @@ TASKS = {
 }
 SCALE = {**TASKS, "algotune": ALGOTUNE_SCALE12_NAMES, "alebench": ALE_SCALE8_TASKS}
 SHORT = dict(adrs="adrs", alphaevolve="ae", algotune="at", alebench="ale")
-ISO = {"i12": "v3_i12_r4", "n6r8": "v3_n6_r8", "n3r16": "v3_n3_r16",
-       "n24r2": "v3_n24_r2", "n48r1": "v3_n48_r1", "s1r48": "v3_s1_r48"}
-AXES = {"neutral": "v3_n3_r16", "decode": "v3_n3r16_decode",
-        "prompt_p1": "v3_n3r16_prompt_p1", "combined": "v3_n3r16_combined",
-        "independent": "v3_i3_r16"}
+AXES = {
+    "neutral": "v3_n3_r16", "decode": "v3_n3r16_decode",
+    "prompt_p1": "v3_n3r16_prompt_p1", "combined": "v3_n3r16_combined",
+    "independent": "v3_i3_r16",
+}
 DECOMP_AXES = {"independent": "v3_i3_r16", "neutral": "v3_n3_r16", "dkg_reps": "v3_n3r16_dkg_reps"}
 PRIMARY_FOCUSED_BENCHMARKS = ("alphaevolve", "alebench")
 FOCUSED_BENCHMARKS = ("alphaevolve", "alebench", "algotune")
-FOCUSED = {"screen", "controls_prompt", "controls_decode", "combined", "focus", "communication", "three_axis", "decomp", "decomp_full"}
+FOCUSED = {
+    "screen", "controls_prompt", "controls_decode", "combined",
+    "focus", "communication", "three_axis", "decomp", "decomp_full",
+}
 
 
 @dataclass(frozen=True)
@@ -53,7 +56,6 @@ class Study:
         cond = CONDITIONS_BY_ID[cid]
         if not self.name.startswith("v3_three_axis_"):
             return cond
-        # Rotate whole assignments, not just models, to preserve joint balance.
         shift = SCALE[self.benchmark].index(task) % 3
 
         def rotate(values):
@@ -77,12 +79,11 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
         sh = SHORT[bm]
         if preset == "smoke":
             task = "ae_erdos_minimum_overlap" if bm == "alphaevolve" else TASKS[bm][0]
-            add(bm, "v3_n3", f"smoke_{sh}", [task], ["V3_N3_K1_DDD", "V3_N3_K3_DKG"])
-        if preset in ("decomp", "decomp_full") and bm in FOCUSED_BENCHMARKS:
+            add(bm, "smoke", f"smoke_{sh}", [task])
+        elif preset in ("decomp", "decomp_full") and bm in FOCUSED_BENCHMARKS:
             for tag, suite in DECOMP_AXES.items():
                 ids = SUITE_ID_MAP[suite]
                 if tag == "independent":
-                    # 9 independent agents (3D+3K+3G) already supply all 27 DKG triplets; drop redundant I3_DKG.
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 1]
                 elif preset == "decomp" and tag == "neutral":
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 3]
@@ -105,7 +106,6 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
                     continue
                 ids = SUITE_ID_MAP[suite]
                 if preset == "screen" and tag in ("prompt_p1", "decode"):
-                    # Compare the deployed recipes first; run fixed controls only for promising axes.
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].group_tag in
                            {"v3_n3r16_tdiv", "v3_n3r16_kw1_kp3"}]
                 elif preset == "controls_prompt":
@@ -113,29 +113,18 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
                 elif preset == "controls_decode":
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].group_tag in {"v3_n3r16_t01", "v3_n3r16_t09"}]
                 elif preset == "focus" and tag == "prompt_p1":
-                    # Only single-family prompt controls are needed for substitution.
                     ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 1]
                 add(bm, suite, f"v3_three_axis_{sh}_{tag}", SCALE[bm], ids)
-        if preset in ("core", "all"):
-            add(bm, "v3_n3", f"v3_{bm}_n3", TASKS[bm])
-        if preset in ("scaling", "all"):
-            add(bm, "v3_scale", f"v3_{bm}_scale", SCALE[bm])
-            if bm in ("adrs", "alphaevolve"):
-                add(bm, "v3_n18", "v3_openended_n18", SCALE[bm])
-        if preset in ("wave2", "iso", "all"):
-            for tag, suite in ISO.items():
-                if preset != "wave2" or tag not in ("n6r8", "n3r16"):
-                    add(bm, suite, f"v3_iso_{sh}_{tag}", SCALE[bm])
     unknown = set(tasks or ()) - {task for study in selected for task in study.tasks}
     if unknown or not selected:
         raise ValueError(f"No matching plan for the selected benchmarks/tasks: {sorted(unknown)}")
     return selected
 
 
-def protocol_id(context: str, output_limit: int | None, repeat_id: int) -> str:
-    """Version inputs that affect predictions, not concurrency, costs or task filters."""
+def protocol_id(output_limit: int | None = None, repeat_id: int = 0) -> str:
+    """Version inputs that affect model behavior or scoring, never concurrency or cost caps."""
     return digest({
-        "harness": "fresh_v2", "context": context, "max_output": output_limit,
+        "harness": "fresh_v2", "board": "shared_full_v1", "max_output": output_limit,
         "repeat_id": repeat_id, "endpoint": resolve_chat_completions_url(),
         "tasks": [asdict(t) for t in TASKS_BY_NAME.values()],
         "scale": SCALE,
@@ -147,22 +136,20 @@ def protocol_id(context: str, output_limit: int | None, repeat_id: int) -> str:
 
 
 def sources(directory: Path, *, summaries: bool = False, consumed: list[Path] | None = None):
-    """Read a canonical archive, old per-core shards and unmerged atomic records."""
+    """Read a directory's archive and unmerged atomic records."""
     read = load_summaries if summaries else iter_jsonl_records
-    for src in _source_dirs(directory):
-        for name in ("runs.jsonl.gz", "runs.jsonl"):
-            yield from read(src / name)
-        for file in sorted((src / ".records").glob("*.json")):
-            record = decode_json(file.read_bytes())
-            if consumed is not None and src == directory:
-                consumed.append(file)
-            yield summary(record) if summaries else record
+    for name in ("runs.jsonl.gz", "runs.jsonl"):
+        yield from read(directory / name)
+    for file in sorted((directory / ".records").glob("*.json")):
+        record = decode_json(file.read_bytes())
+        if consumed is not None:
+            consumed.append(file)
+        yield summary(record) if summaries else record
 
 
 def consolidate(directory: Path, task_key: str) -> int:
     """Preserve all conditions and prefer complete runs, never higher scores."""
     winners, consumed = {}, []
-    # Shards need not be sorted. Retain summaries and offsets, not every step's code.
     with tempfile.TemporaryFile() as spool:
         for record in sources(directory, consumed=consumed):
             key = record["condition_id"], record[task_key]
@@ -208,8 +195,6 @@ def ordered_jobs(plans: list[Plan]) -> list[tuple[Plan, str, str]]:
     """Alternate families instead of dispatching an entire single-model arm at once."""
     queues = []
     for p in plans:
-        # Each task's different treatments can reuse the prepared evaluator. Cycle
-        # through rosters before starting more treatments of the same roster.
         repeats = Counter()
         priority = {}
         for i, cid in enumerate(p.study.conditions):
@@ -222,35 +207,22 @@ def ordered_jobs(plans: list[Plan]) -> list[tuple[Plan, str, str]]:
             grouped[task].append(cid)
         queues.append([[(p, task, cid) for cid in sorted(grouped[task], key=priority.get)]
                        for task in sorted(grouped)])
-    # Interleave by task across studies. The client still gates every POST.
     return [job for row in zip_longest(*queues) for group in row if group for job in group]
 
 
-def _source_dirs(directory: Path) -> list[Path]:
-    directories = [directory, *sorted(directory.parent.glob(f"{directory.name}_c[0-9]*"))]
-    if directory.name == "v3_openended_n18":
-        directories.extend(directory.parent / f"v3_{bm}_n18" for bm in ("adrs", "alphaevolve"))
-    return directories
-
-
-def plan(study: Study, directory: Path, protocol: str, *, archive: bool = False, repair: bool = False) -> Plan:
+def plan(study: Study, directory: Path, protocol: str, *, repair: bool = False) -> Plan:
     keys = [(t, c) for t in study.tasks for c in study.conditions]
     wanted = set(keys)
     complete, flagged = set(), set()
-    # Legacy coverage is for skipping only. Never write through to the published data.
-    locations = [directory]
-    if archive and directory != RESULTS_DIR / study.name:
-        locations.append(RESULTS_DIR / study.name)
-    for location in locations:
-        for row in sources(location, summaries=True):
-            if location == directory and row.get("protocol") not in (None, protocol):
-                raise ValueError(f"Protocol changed in {directory}; choose another results directory")
-            key = row[study.task_key], row["condition_id"]
-            if key in wanted:
-                if row.get("_run_status") == "complete":
-                    complete.add(key)
-                elif row.get("_run_status") == "flagged":
-                    flagged.add(key)
+    for row in sources(directory, summaries=True):
+        if row.get("protocol") not in (None, protocol):
+            raise ValueError(f"Protocol changed in {directory}; choose another results directory")
+        key = row[study.task_key], row["condition_id"]
+        if key in wanted:
+            if row.get("_run_status") == "complete":
+                complete.add(key)
+            elif row.get("_run_status") == "flagged":
+                flagged.add(key)
     flagged -= complete
     pending = [key for key in keys if key not in complete and (repair or key not in flagged)]
     remaining, saved = 0, 0

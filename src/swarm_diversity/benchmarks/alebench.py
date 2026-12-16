@@ -702,25 +702,25 @@ class ALEBenchAdapter:
         p = self.prob
         lr = p.standings.n_humans
         last_perf = int(p.rank_perf.get_performance(lr))
-        seen: dict[str, ALEEvalResult] = {}
-        if best and best.get("code"):
-            priv = await self._run(best["code"], private=True)
-            seen[best["code"]] = priv
+        agent_bests = best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)
+        unique_codes = list(dict.fromkeys(
+            c for s in (best, *agent_bests) if s and (c := s.get("code"))
+        ))
+        evals = await asyncio.gather(*(self._run(c, private=True) for c in unique_codes))
+        seen: dict[str, ALEEvalResult] = dict(zip(unique_codes, evals))
+        if best and best.get("code") in seen:
+            priv = seen[best["code"]]
         else:
             priv = ALEEvalResult(False, False, 0, len(p.priv_case_files), 0, 0.0, 0.0, 0.0, private_rank=lr, private_performance=last_perf)
         per_agent = []
-        for a, ba in enumerate(best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)):
+        for a, ba in enumerate(agent_bests):
             if ba is None:
                 per_agent.append({
                     "agent_idx": a, "model": cond.roster[a], "dev_valid": False,
                     "dev_rank": [0, 0, -1e18], "round_idx": -1, "ood_valid": False, "ood_score": last_perf,
                 })
                 continue
-            code = ba["code"]
-            ap = seen.get(code)
-            if ap is None:
-                ap = await self._run(code, private=True)
-                seen[code] = ap
+            ap = seen[ba["code"]]
             per_agent.append({
                 "agent_idx": a, "model": ba.get("model_short_id") or cond.roster[a], "dev_valid": True,
                 "dev_rank": list(self.rank_key(ba)), "round_idx": int(ba["round_idx"]),

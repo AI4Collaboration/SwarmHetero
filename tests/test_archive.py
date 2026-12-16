@@ -25,7 +25,7 @@ class ArchiveTests(unittest.TestCase):
         env = patch.dict(os.environ, SWARM_ANALYSIS_CACHE=str(self.cache), SWARM_DISABLE_DISK_CACHE="0")
         env.start()
         self.addCleanup(env.stop)
-        self.study = Study("adrs", "v3_n3", "trial", ["a", "b"], [self.cid])
+        self.study = Study("adrs", "smoke", "trial", ["a", "b"], [self.cid])
         self.steps = [{"round_idx": i // 3 + 1, "agent_idx": i % 3, "code": "a" * 100} for i in range(12)]
 
     def record(self, task):

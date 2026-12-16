@@ -22,7 +22,7 @@ from swarm_diversity.swarm import OpenEndedAdapter
 
 class SchedulingTests(unittest.IsolatedAsyncioTestCase):
     def test_reordered_pending_jobs_are_exact_permutations(self):
-        for preset in ["screen", "all", "three_axis"]:
+        for preset in ["decomp", "decomp_full", "screen", "three_axis"]:
             plans = []
             for study in run.studies(preset, run.TASKS):
                 jobs = [(t, c) for t in study.tasks for c in study.conditions]

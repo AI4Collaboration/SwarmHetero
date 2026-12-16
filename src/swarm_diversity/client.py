@@ -121,13 +121,14 @@ class OpenRouterClient:
         self,
         max_concurrency: int | None = None,
         max_usd: float = 1200.0,
-        timeout_s: float = 1200.0,
+        timeout_s: float = 480.0,
         base_url: str | None = None,
         api_key: str | None = None,
         *,
         max_calls: int | None = None,
         max_output_tokens: int | None = None,
         keep_reasoning: bool = True,
+        stall_s: float = 180.0,
     ) -> None:
         self.chat_url = resolve_chat_completions_url(base_url)
         self.is_openrouter = urlsplit(self.chat_url).hostname == "openrouter.ai"
@@ -154,14 +155,14 @@ class OpenRouterClient:
 
         unlimited = (not self.is_openrouter) or os.environ.get("SWARM_UNLIMITED_CONCURRENCY", "0") == "1"
         per_m = os.environ.get("SWARM_PER_MODEL_CONCURRENCY", "").strip()
-        or_caps = {"glm": 12, "deepseek": 36, "kimi": 48, "nemotron": 64}
+        or_caps = {"glm": 48, "deepseek": 48, "kimi": 48}
         self._model_limiters: dict[str, _AdaptiveLimiter] = {}
         for m in MODELS:
             em = os.environ.get(f"SWARM_CONCURRENCY_{m.upper()}", "").strip()
             cap = min(eff, max(1, int(em))) if em.isdigit() else (min(eff, max(1, int(per_m))) if per_m.isdigit() else (eff if unlimited else min(eff, or_caps.get(m, eff))))
             self._model_limiters[m] = _AdaptiveLimiter(cap, min_limit=min(2, cap))
 
-        self._stagger_s = ({"glm": 0.40, "deepseek": 0.10, "kimi": 0.08, "nemotron": 0.05} if (self.is_openrouter and not unlimited) else {})
+        self._stagger_s = ({k: 0.05 for k in MODELS} if (self.is_openrouter and not unlimited) else {})
         self._dispatch_locks = {k: asyncio.Lock() for k in MODELS}
         self._last_dispatch: dict[str, float] = {}
         self._rl_until: dict[str, float] = {}
@@ -172,6 +173,7 @@ class OpenRouterClient:
         self._disable_stream = os.environ.get("SWARM_DISABLE_STREAMING", "0") == "1"
         self._max_usd, self._spent_usd, self._total_calls, self._rl_waits, self._err_retries = float(max_usd), 0.0, 0, 0, 0
         self._max_total_s = float(timeout_s)
+        self._stall_s = float(stall_s)
         self._budget = asyncio.Condition()
         try:
             import h2  # noqa: F401
@@ -262,9 +264,12 @@ class OpenRouterClient:
                 if resp.status_code != 200:
                     return resp.status_code, resp, (await resp.aread()).decode("utf-8", errors="ignore"), "", "", "", {}, ""
                 c_parts, r_parts, finish, provider, usage, serr = [], [], "", "", {}, ""
-                # _request enforces the whole-stream deadline via wait_for.
+                # _request enforces the whole-stream deadline; stall_s catches keep-alive-only hangs.
+                last_progress = time.monotonic()
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
+                        if time.monotonic() - last_progress > self._stall_s:
+                            raise TimeoutError(f"SSE stream stalled (>{self._stall_s:.0f}s without token delta)")
                         continue
                     raw = line[5:]
                     try:
@@ -283,10 +288,19 @@ class OpenRouterClient:
                     for item in ch.get("choices") or ():
                         finish = str(item.get("finish_reason") or finish)
                         d = item.get("delta") or {}
+                        has_delta = False
                         if d.get("content"):
                             c_parts.append(d["content"])
-                        if self.keep_reasoning and (d.get("reasoning") or d.get("reasoning_content")):
-                            r_parts.append(d.get("reasoning") or d.get("reasoning_content"))
+                            has_delta = True
+                        rtxt = d.get("reasoning") or d.get("reasoning_content")
+                        if rtxt:
+                            has_delta = True
+                            if self.keep_reasoning:
+                                r_parts.append(rtxt)
+                        if has_delta or finish:
+                            last_progress = time.monotonic()
+                    if time.monotonic() - last_progress > self._stall_s:
+                        raise TimeoutError(f"SSE stream stalled (>{self._stall_s:.0f}s without token delta)")
                 if not finish and not serr:
                     serr = "Stream closed without a finish reason"
                 return 200, resp, serr, "".join(c_parts), "".join(r_parts), finish, usage, provider

@@ -18,10 +18,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-plots = ["matplotlib", "pillow"]
-adrs = ["networkx", "pandas", "graphviz", "colorama"]
+adrs = ["networkx<3.4", "pandas", "graphviz", "colorama"]
 algotune = [
-    "networkx",
+    "networkx<3.4",
     "cython",
     "setuptools",
     "numba",
@@ -32,7 +31,7 @@ algotune = [
     "ortools<9.12.0",
     "python-sat",
 ]
-all = ["swarm-hetero[adrs,algotune,plots]"]
+all = ["swarm-hetero[adrs,algotune]"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

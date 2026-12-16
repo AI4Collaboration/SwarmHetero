@@ -27,9 +27,9 @@ class ModelSpec:
 
 
 MODELS: dict[str, ModelSpec] = {
-    "deepseek": ModelSpec("deepseek", "deepseek", "deepseek/deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash", 0.02, 0.20, 131072, 0.4, {"effort": "high"}),
-    "kimi": ModelSpec("kimi", "kimi", "moonshotai/kimi-k3.1-pro", "Kimi-K3.1-Pro", 0.25, 8.10, 65536, 0.4, {"effort": "high"}),
-    "glm": ModelSpec("glm", "glm", "z-ai/glm-5.3-flash", "GLM-5.3-Flash", 0.04, 0.40, 128000, 0.4, {"effort": "high"}),
+    "deepseek": ModelSpec("deepseek", "deepseek", "deepseek/deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash", 0.30, 1.20, 131072, 0.4, {"effort": "high"}),
+    "kimi": ModelSpec("kimi", "kimi", "moonshotai/kimi-k3.1-pro", "Kimi-K3.1-Pro", 2.00, 10.00, 65536, 0.4, {"effort": "high"}),
+    "glm": ModelSpec("glm", "glm", "z-ai/glm-5.3-flash", "GLM-5.3-Flash", 0.15, 0.50, 128000, 0.4, {"effort": "high"}),
     "nemotron": ModelSpec("nemotron", "nemotron", "nvidia/nemotron-3-ultra-550b-a55b", "Nemotron-3-Ultra-550B", 0.50, 2.15, 32768, 0.4, {"effort": "high"}),
 }
 
@@ -163,6 +163,10 @@ V3_SCALE_CONDITIONS = V3_N6_CONDITIONS + V3_N12_CONDITIONS
 V3_I12_R4_CONDITIONS = _dkg_quad("V3_I12", 12, 4, "independent", "v3_i12")
 V3_N6_R8_CONDITIONS = _dkg_quad("V3_N6R8", 6, 8, "blackboard", "v3_n6r8")
 V3_N3_R16_CONDITIONS = _dkg_quad("V3_N3R16", 3, 16, "blackboard", "v3_n3r16")
+V3_N3R16_DKG_REP_CONDITIONS: list[ConditionSpec] = [
+    ConditionSpec("V3_N3R16_K3_DKG_REP1", 3, 3, ("kimi", "glm", "deepseek"), "blackboard", 16, "v3_n3r16_k3_rep"),
+    ConditionSpec("V3_N3R16_K3_DKG_REP2", 3, 3, ("glm", "deepseek", "kimi"), "blackboard", 16, "v3_n3r16_k3_rep"),
+]
 V3_I3_R16_CONDITIONS = _dkg_quad("V3_I3R16", 3, 16, "independent", "v3_i3r16")
 V3_N24_R2_CONDITIONS = _dkg_quad("V3_N24R2", 24, 2, "blackboard", "v3_n24r2")
 V3_N48_R1_CONDITIONS = _dkg_quad("V3_N48R1", 48, 1, "independent", "v3_n48r1")
@@ -228,6 +232,7 @@ _SUITES: dict[str, list[ConditionSpec]] = {
     "v3_i12_r4": V3_I12_R4_CONDITIONS,
     "v3_n6_r8": V3_N6_R8_CONDITIONS,
     "v3_n3_r16": V3_N3_R16_CONDITIONS,
+    "v3_n3r16_dkg_reps": V3_N3R16_DKG_REP_CONDITIONS,
     "v3_i3_r16": V3_I3_R16_CONDITIONS,
     "v3_n24_r2": V3_N24_R2_CONDITIONS,
     "v3_n48_r1": V3_N48_R1_CONDITIONS,
@@ -240,7 +245,7 @@ SUITE_ID_MAP: dict[str, list[str]] = {k: [c.condition_id for c in v] for k, v in
 ALL_CONDITIONS: list[ConditionSpec] = (
     SWARM_N4_CONDITIONS + SWARM_N16_CONDITIONS + SEQUENTIAL_ABLATION_CONDITIONS
     + V3_N3_CONDITIONS + V3_N6_CONDITIONS + V3_N12_CONDITIONS + V3_N18_CONDITIONS
-    + V3_I12_R4_CONDITIONS + V3_N6_R8_CONDITIONS + V3_N3_R16_CONDITIONS + V3_I3_R16_CONDITIONS
+    + V3_I12_R4_CONDITIONS + V3_N6_R8_CONDITIONS + V3_N3_R16_CONDITIONS + V3_N3R16_DKG_REP_CONDITIONS + V3_I3_R16_CONDITIONS
     + V3_N48_R1_CONDITIONS + V3_N24_R2_CONDITIONS + V3_S1_R48_CONDITIONS
     + V3_N3R16_DECODE_CONDITIONS + V3_N3R16_PROMPT_P1_CONDITIONS + V3_N3R16_COMBINED_CONDITIONS
 )

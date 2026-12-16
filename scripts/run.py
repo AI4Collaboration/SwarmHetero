@@ -58,7 +58,7 @@ def dispatch(args):
     if args.merge:
         if root.resolve() == RESULTS_DIR.resolve():
             raise ValueError("Published archives are read-only; merge a separate results root")
-        datasets = studies("all", TASKS) + studies("three_axis", TASKS)
+        datasets = studies("all", TASKS) + studies("three_axis", TASKS) + studies("decomp_full", TASKS)
         for directory, key in dict.fromkeys((root / s.name, s.task_key) for s in datasets):
             if not directory.exists() and not any(root.glob(directory.name + "_c*")) and not (
                 directory.name == "v3_openended_n18" and any(root.glob("v3_*_n18"))
@@ -96,7 +96,10 @@ def dispatch(args):
             for p in plans:
                 if (p.directory / ".records").is_dir():
                     consolidate(p.directory, p.study.task_key)
-    if args.preset in FOCUSED:
+    if args.preset in ("decomp", "decomp_full"):
+        from swarm_diversity.analysis import run_decomp
+        print(json.dumps(run_decomp(root), indent=2))
+    elif args.preset in FOCUSED:
         from swarm_diversity.analysis import run_three_axis
         print(json.dumps(run_three_axis(root), indent=2))
 

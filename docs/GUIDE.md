@@ -20,6 +20,8 @@ Run in gated stages into the same output root so earlier runs are automatically 
 | `combined` | 3 | 3,456 | Vary both prompt and temperature (one run per family, rotated by task); run **only** if one intervention partially recovers the family gain |
 | `focus` | 25 | 28,800 | Full `screen + controls_prompt + controls_decode` |
 | `communication` | 8 | 9,216 | Neutral teams with and without a shared board (`v3_n3_r16` vs. `v3_i3_r16`) |
+| `decomp` | 5 | 5,760 | Lightweight Gate 1 selection-vs-communication check (`T0` isolated `3D+3K+3G` + 2 `DKG` rooms; `1,920` calls on `--benchmarks alebench`) |
+| `decomp_full` | 9 | 10,368 | Full 9-agent (`3D+3K+3G`) `T0 / T1 / T2` decomposition (`C1..C4` at 48 calls, `P0..P2` at 144 calls, and per-family OOD lift) |
 | `three_axis` | 38 | 43,776 | Full matrix (`focus + 6 DKG prompt + 4 independent + 3 combined`) |
 
 **Main outcome.** Compare the mixed-family neutral team to (a) single-family teams using varied prompts and (b) single-family teams using varied temperatures, averaging equally over the three possible single families. `direct_comparisons` uses the same tasks for both comparisons, and `recovery_rate` reports $\Delta_a / \Delta_{\mathrm{weight}}$ on matched tasks when $\Delta_{\mathrm{weight}} > 0$ (`null` otherwise). A nonsignificant difference does not establish equivalence. Specify a meaningful tolerance for each benchmark before making a non-inferiority claim.

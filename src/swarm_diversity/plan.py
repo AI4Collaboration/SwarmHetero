@@ -31,9 +31,10 @@ ISO = {"i12": "v3_i12_r4", "n6r8": "v3_n6_r8", "n3r16": "v3_n3_r16",
 AXES = {"neutral": "v3_n3_r16", "decode": "v3_n3r16_decode",
         "prompt_p1": "v3_n3r16_prompt_p1", "combined": "v3_n3r16_combined",
         "independent": "v3_i3_r16"}
+DECOMP_AXES = {"independent": "v3_i3_r16", "neutral": "v3_n3_r16", "dkg_reps": "v3_n3r16_dkg_reps"}
 PRIMARY_FOCUSED_BENCHMARKS = ("alphaevolve", "alebench")
 FOCUSED_BENCHMARKS = ("alphaevolve", "alebench", "algotune")
-FOCUSED = {"screen", "controls_prompt", "controls_decode", "combined", "focus", "communication", "three_axis"}
+FOCUSED = {"screen", "controls_prompt", "controls_decode", "combined", "focus", "communication", "three_axis", "decomp", "decomp_full"}
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,18 @@ def studies(preset: str, benchmarks, tasks=None) -> list[Study]:
         if preset == "smoke":
             task = "ae_erdos_minimum_overlap" if bm == "alphaevolve" else TASKS[bm][0]
             add(bm, "v3_n3", f"smoke_{sh}", [task], ["V3_N3_K1_DDD", "V3_N3_K3_DKG"])
-        if preset in FOCUSED and bm in FOCUSED_BENCHMARKS:
+        if preset in ("decomp", "decomp_full") and bm in FOCUSED_BENCHMARKS:
+            for tag, suite in DECOMP_AXES.items():
+                ids = SUITE_ID_MAP[suite]
+                if tag == "independent":
+                    # 9 independent agents (3D+3K+3G) already supply all 27 DKG triplets; drop redundant I3_DKG.
+                    ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 1]
+                elif preset == "decomp" and tag == "neutral":
+                    ids = [c for c in ids if CONDITIONS_BY_ID[c].k_families == 3]
+                elif preset == "decomp" and tag == "dkg_reps":
+                    ids = ids[:1]
+                add(bm, suite, f"v3_three_axis_{sh}_{tag}", SCALE[bm], ids)
+        elif preset in FOCUSED and bm in FOCUSED_BENCHMARKS:
             for tag, suite in AXES.items():
                 if preset == "screen" and tag not in ("neutral", "decode", "prompt_p1"):
                     continue

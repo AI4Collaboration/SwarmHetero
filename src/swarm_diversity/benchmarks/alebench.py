@@ -31,7 +31,10 @@ import numpy as np
 from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ConditionSpec
 from swarm_diversity.fork_eval import fast_temp_dir
-from swarm_diversity.swarm import EvaluationFlights, candidate_env, eval_unique_async, extract_cpp_features, parse_swarm_metadata
+from swarm_diversity.swarm import (
+    EvaluationFlights, best_steps_by_agent, candidate_env, eval_unique_async,
+    extract_cpp_features, parse_swarm_metadata,
+)
 
 CACHE_DIR = Path("/tmp/bmk_cache/ale_bench")
 HF_BASE_URL = "https://huggingface.co/datasets/SakanaAI/ALE-Bench/resolve/main"
@@ -697,11 +700,32 @@ class ALEBenchAdapter:
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         p = self.prob
+        lr = p.standings.n_humans
+        last_perf = int(p.rank_perf.get_performance(lr))
+        seen: dict[str, ALEEvalResult] = {}
         if best and best.get("code"):
             priv = await self._run(best["code"], private=True)
+            seen[best["code"]] = priv
         else:
-            lr = p.standings.n_humans
-            priv = ALEEvalResult(False, False, 0, len(p.priv_case_files), 0, 0.0, 0.0, 0.0, private_rank=lr, private_performance=p.rank_perf.get_performance(lr))
+            priv = ALEEvalResult(False, False, 0, len(p.priv_case_files), 0, 0.0, 0.0, 0.0, private_rank=lr, private_performance=last_perf)
+        per_agent = []
+        for a, ba in enumerate(best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)):
+            if ba is None:
+                per_agent.append({
+                    "agent_idx": a, "model": cond.roster[a], "dev_valid": False,
+                    "dev_rank": [0, 0, -1e18], "round_idx": -1, "ood_valid": False, "ood_score": last_perf,
+                })
+                continue
+            code = ba["code"]
+            ap = seen.get(code)
+            if ap is None:
+                ap = await self._run(code, private=True)
+                seen[code] = ap
+            per_agent.append({
+                "agent_idx": a, "model": ba.get("model_short_id") or cond.roster[a], "dev_valid": True,
+                "dev_rank": list(self.rank_key(ba)), "round_idx": int(ba["round_idx"]),
+                "ood_valid": bool(ap.compiled), "ood_score": int(ap.private_performance or 0),
+            })
         return {
             "benchmark": "ale_bench", "problem_id": p.problem_id, "is_lite": p.is_lite, "problem_type": p.problem_type, "score_type": p.score_type,
             "condition_id": cond.condition_id, "k_families": cond.k_families, "swarm_size": cond.swarm_size, "mode": cond.mode,
@@ -715,5 +739,6 @@ class ALEBenchAdapter:
             "priv_overall_score": priv.overall_score, "priv_rank": int(priv.private_rank or p.standings.n_humans),
             "priv_performance": int(priv.private_performance or 0), "priv_human_pct": float(priv.private_human_pct),
             "priv_norm_top1": float(priv.private_norm_top1), "priv_p10_ratio": float(priv.private_p10_ratio),
-            "priv_mean_elapsed_s": float(priv.mean_elapsed_s), "emergent": emergent, "steps": steps,
+            "priv_mean_elapsed_s": float(priv.mean_elapsed_s), "per_agent_ood": per_agent,
+            "emergent": emergent, "steps": steps,
         }

@@ -248,7 +248,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.005)
             return httpx.Response(200, json={"choices": [{"message": {"content": "note"}, "finish_reason": "stop"}]})
 
-        client = await self.setup_client(handler, max_usd=0.001, max_output_tokens=100, max_concurrency=4)
+        client = await self.setup_client(handler, max_usd=0.0015, max_output_tokens=100, max_concurrency=4)
         results = await asyncio.gather(*(client.complete("kimi", "s", "u") for _ in range(5)), return_exceptions=True)
         self.assertEqual(len(payloads), 1)
         self.assertEqual(payloads[0]["max_tokens"], 100)

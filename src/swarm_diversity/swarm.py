@@ -596,6 +596,19 @@ class BenchmarkAdapter(Protocol):
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]: ...
 
 
+def best_steps_by_agent(
+    steps: Sequence[dict[str, Any]],
+    n_agents: int,
+    valid_key: str,
+    rank_key_fn: Callable[[dict[str, Any]], Any],
+) -> list[dict[str, Any] | None]:
+    out: list[dict[str, Any] | None] = []
+    for a in range(n_agents):
+        valid_a = [s for s in steps if int(s["agent_idx"]) == a and s.get(valid_key) and s.get("code")]
+        out.append(max(valid_a, key=rank_key_fn) if valid_a else None)
+    return out
+
+
 class OpenEndedAdapter:
     """Shared lightweight adapter for ADRS & AlphaEvolve (LRU cache + in-round deduplication)."""
     code_lang = "python"
@@ -667,9 +680,31 @@ class OpenEndedAdapter:
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         sv, ssc = False, 0.0
+        seen: dict[str, tuple[bool, float]] = {}
         if best and best.get("dev_valid") and best.get("code"):
             sv, _, raw_s, _, _ = await self._eval(best["code"], True)
             ssc = raw_s if (sv and math.isfinite(raw_s)) else 0.0
+            seen[best["code"]] = (sv, ssc)
+        per_agent = []
+        for a, ba in enumerate(best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)):
+            if ba is None:
+                per_agent.append({
+                    "agent_idx": a, "model": cond.roster[a], "dev_valid": False,
+                    "dev_score": None, "round_idx": -1, "ood_valid": False, "ood_score": 0.0,
+                })
+                continue
+            code = ba["code"]
+            if code in seen:
+                av, asc = seen[code]
+            else:
+                av, _, raw_a, _, _ = await self._eval(code, True)
+                asc = raw_a if (av and math.isfinite(raw_a)) else 0.0
+                seen[code] = (av, asc)
+            per_agent.append({
+                "agent_idx": a, "model": ba.get("model_short_id") or cond.roster[a], "dev_valid": True,
+                "dev_score": float(ba["dev_score"]), "round_idx": int(ba["round_idx"]),
+                "ood_valid": av, "ood_score": asc,
+            })
         return {
             "benchmark": self.benchmark, "task_name": self.task_name, "domain": self.domain,
             "condition_id": cond.condition_id, "k_families": cond.k_families, "swarm_size": cond.swarm_size,
@@ -678,7 +713,8 @@ class OpenEndedAdapter:
             "best_dev_valid": bool(best and best.get("dev_valid")), "best_dev_score": best["dev_score"] if best else 0.0,
             "sealed_valid": sv, "sealed_score": ssc, "best_agent_idx": best["agent_idx"] if best else -1,
             "best_round_idx": best["round_idx"] if best else -1, "best_model": best["model_short_id"] if best else "",
-            "best_code": best["code"] if best else "", "emergent": emergent, "steps": steps,
+            "best_code": best["code"] if best else "", "per_agent_ood": per_agent,
+            "emergent": emergent, "steps": steps,
         }
 
 

@@ -32,6 +32,7 @@ from swarm_diversity.config import ALGOTUNE_TASKS_DIR, ConditionSpec, RESULTS_DI
 from swarm_diversity.fork_eval import ForkWorkerPool, fast_temp_dir
 from swarm_diversity.swarm import (
     SINGLE_THREAD_BLAS_ENV,
+    best_steps_by_agent,
     candidate_env,
     extract_ast_features,
     parse_swarm_metadata,
@@ -551,13 +552,39 @@ class AlgoTuneAdapter:
 
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         tv, ts, ov, os_ = False, 1.0, False, 1.0
+        seen: dict[tuple[str, str], tuple[bool, float]] = {}
         if best and best.get("dev_valid") and best.get("code"):
-            _, so, _ = await asyncio.to_thread(precompile_cython, best.get("cython_code") or "")
+            cy_b = best.get("cython_code") or ""
+            _, so, _ = await asyncio.to_thread(precompile_cython, cy_b)
             async with self.eval_lock:
-                et = await asyncio.to_thread(evaluate_solver, self.task_name, best["code"], "" if so else (best.get("cython_code") or ""), "test", self.test_repeats, self.cpu_core, 45.0, self.cache_dir, so)
-                eo = await asyncio.to_thread(evaluate_solver, self.task_name, best["code"], "" if so else (best.get("cython_code") or ""), "ood", self.ood_repeats, self.cpu_core, 45.0, self.cache_dir, so)
+                et = await asyncio.to_thread(evaluate_solver, self.task_name, best["code"], "" if so else cy_b, "test", self.test_repeats, self.cpu_core, 45.0, self.cache_dir, so)
+                eo = await asyncio.to_thread(evaluate_solver, self.task_name, best["code"], "" if so else cy_b, "ood", self.ood_repeats, self.cpu_core, 45.0, self.cache_dir, so)
             tv, ts = bool(et.valid), float(et.speedup) if et.valid else 1.0
             ov, os_ = bool(eo.valid), float(eo.speedup) if eo.valid else 1.0
+            seen[(best["code"], cy_b)] = (ov, os_)
+        per_agent = []
+        for a, ba in enumerate(best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)):
+            if ba is None:
+                per_agent.append({
+                    "agent_idx": a, "model": cond.roster[a], "dev_valid": False,
+                    "dev_score": None, "round_idx": -1, "ood_valid": False, "ood_score": 1.0,
+                })
+                continue
+            cy_a = ba.get("cython_code") or ""
+            key = (ba["code"], cy_a)
+            if key in seen:
+                aov, aos = seen[key]
+            else:
+                _, so_a, _ = await asyncio.to_thread(precompile_cython, cy_a)
+                async with self.eval_lock:
+                    eo_a = await asyncio.to_thread(evaluate_solver, self.task_name, ba["code"], "" if so_a else cy_a, "ood", self.ood_repeats, self.cpu_core, 45.0, self.cache_dir, so_a)
+                aov, aos = bool(eo_a.valid), float(eo_a.speedup) if (eo_a.valid and math.isfinite(eo_a.speedup)) else 1.0
+                seen[key] = (aov, aos)
+            per_agent.append({
+                "agent_idx": a, "model": ba.get("model_short_id") or cond.roster[a], "dev_valid": True,
+                "dev_score": float(ba["dev_speedup"]), "round_idx": int(ba["round_idx"]),
+                "ood_valid": aov, "ood_score": aos,
+            })
         return {
             "benchmark": "algotune", "task_name": self.task_name, "category": self.spec.category,
             "timing_protocol": _TIMING_PROTOCOL,
@@ -568,5 +595,6 @@ class AlgoTuneAdapter:
             "best_dev_valid": bool(best and best.get("dev_valid")), "best_dev_speedup": best["dev_speedup"] if best else 1.0,
             "best_valid_test": tv, "test_speedup": ts, "best_valid_ood": ov, "ood_speedup": os_,
             "best_agent_idx": best["agent_idx"] if best else -1, "best_round_idx": best["round_idx"] if best else -1,
-            "best_model": best["model_short_id"] if best else "", "emergent": emergent, "steps": steps,
+            "best_model": best["model_short_id"] if best else "", "per_agent_ood": per_agent,
+            "emergent": emergent, "steps": steps,
         }

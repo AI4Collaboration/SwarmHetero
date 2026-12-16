@@ -10,6 +10,7 @@ import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from importlib.util import find_spec
+from itertools import product
 from pathlib import Path
 from statistics import fmean
 from typing import Any
@@ -23,7 +24,7 @@ from swarm_diversity.archive import (
 from swarm_diversity.config import (
     ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, ALPHAEVOLVE_16_TASKS, CONDITIONS_BY_ID, REPO_ROOT, SUITE_ID_MAP,
 )
-from swarm_diversity.plan import AXES
+from swarm_diversity.plan import AXES, DECOMP_AXES
 
 _OOD_FN = {
     "ADRS": ("task_name", lambda r: float(r.get("sealed_score", 0.0))),
@@ -545,12 +546,161 @@ def run_three_axis(results_dir: Path = REPO_ROOT / "runs/r0") -> dict[str, Any]:
     }
 
 
+def _agent_dev_key(tag: str, entry: dict[str, Any]) -> tuple:
+    if not entry.get("dev_valid"):
+        return (0, 0, -1e18) if tag == "ale" else (0, -1e18)
+    if tag == "ale":
+        rank = entry.get("dev_rank")
+        if isinstance(rank, (list, tuple)) and len(rank) == 3:
+            return (int(rank[0]), int(rank[1]), float(rank[2]))
+        return (0, 0, -1e18)
+    sc = entry.get("dev_score")
+    return (1, float(sc)) if sc is not None and math.isfinite(sc) else (0, -1e18)
+
+
+def _agent_ood_val(tag: str, entry: dict[str, Any]) -> float | None:
+    sc = entry.get("ood_score")
+    if sc is None or not math.isfinite(sc):
+        return None
+    if tag == "ale":
+        return float(sc)
+    if tag == "ae":
+        return float(sc) if entry.get("ood_valid") else 0.0
+    if not entry.get("ood_valid") or sc <= 0:
+        return 0.0
+    return math.log(max(1.0, float(sc)))
+
+
+def _decomp_benchmark(root: Path, tag: str, task_key: str, tasks: list[str]) -> dict[str, Any]:
+    room_scores: dict[str, _TaskValues] = defaultdict(dict)
+    agents_by_task: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(dict)
+    protocols = set()
+    coverage = {}
+    for source, suite in DECOMP_AXES.items():
+        ids = set(SUITE_ID_MAP[suite])
+        path = root / f"v3_three_axis_{tag}_{source}" / "runs.jsonl.gz"
+        used = excluded = 0
+        for row in _load_run_summaries(path):
+            cid, task = row.get("condition_id"), row.get(task_key)
+            if (cid not in ids or task not in tasks or row.get("total_calls") != 48
+                    or row.get("rounds") != 16 or row.get("swarm_size") != 3
+                    or row.get("mode") != CONDITIONS_BY_ID[cid].mode
+                    or (row.get("_has_steps") and row.get("_run_status") != "complete")):
+                excluded += 1
+                continue
+            score = _axis_score(tag, row)
+            if score is None:
+                excluded += 1
+                continue
+            if cid in room_scores[task]:
+                raise ValueError(f"Duplicate task/condition in {path}: {task}/{cid}")
+            protocols.add(row.get("protocol"))
+            if len(protocols) > 1:
+                raise ValueError(f"Cannot compare mixed protocols in {root} for {tag}")
+            room_scores[task][cid] = score
+            pa = row.get("per_agent_ood")
+            if isinstance(pa, list) and len(pa) == 3 and all(_agent_ood_val(tag, e) is not None for e in pa):
+                agents_by_task[task][cid] = pa
+            used += 1
+        coverage[source] = {"runs": used, "excluded": excluded}
+
+    t0_cids = ("V3_I3R16_K1_D3", "V3_I3R16_K1_K3", "V3_I3R16_K1_G3")
+    t1_cids = ("V3_N3R16_K1_D3", "V3_N3R16_K1_K3", "V3_N3R16_K1_G3")
+    t2_cids = ("V3_N3R16_K3_DKG", "V3_N3R16_K3_DKG_REP1", "V3_N3R16_K3_DKG_REP2")
+    fam_t0 = {"deepseek": t0_cids[0], "kimi": t0_cids[1], "glm": t0_cids[2]}
+    fam_t1 = {"deepseek": t1_cids[0], "kimi": t1_cids[1], "glm": t1_cids[2]}
+
+    c1: _TaskValues = {}
+    c2: _TaskValues = {}
+    c3: _TaskValues = {}
+    c4: _TaskValues = {}
+    p0: _TaskValues = {}
+    p1: _TaskValues = {}
+    p2: _TaskValues = {}
+    t2_reps: dict[str, int] = {}
+    t2_fam: dict[str, _TaskValues] = {f: {} for f in fam_t0}
+    t1_fam: dict[str, _TaskValues] = {f: {} for f in fam_t1}
+    t0_fam: dict[str, _TaskValues] = {f: {} for f in fam_t0}
+
+    def _pool_best(entries: list[dict[str, Any]]) -> float:
+        winner = max(entries, key=lambda e: _agent_dev_key(tag, e))
+        val = _agent_ood_val(tag, winner)
+        assert val is not None
+        return val
+
+    for task in tasks:
+        rs = room_scores.get(task, {})
+        ag = agents_by_task.get(task, {})
+        if set(t0_cids) <= rs.keys():
+            c1[task] = fmean(rs[c] for c in t0_cids)
+        if set(t0_cids) <= ag.keys():
+            d_a, k_a, g_a = ag[t0_cids[0]], ag[t0_cids[1]], ag[t0_cids[2]]
+            c2[task] = fmean(_pool_best([x, y, z]) for x, y, z in product(d_a, k_a, g_a))
+            p0[task] = _pool_best(d_a + k_a + g_a)
+            for fam, cid in fam_t0.items():
+                t0_fam[fam][task] = fmean(_agent_ood_val(tag, e) for e in ag[cid])  # type: ignore[arg-type]
+        if set(t1_cids) <= rs.keys():
+            c3[task] = fmean(rs[c] for c in t1_cids)
+        for fam, cid in fam_t1.items():
+            if cid in rs:
+                t1_fam[fam][task] = rs[cid]
+        if set(t1_cids) <= ag.keys():
+            p1[task] = _pool_best([e for c in t1_cids for e in ag[c]])
+        avail_t2 = [c for c in t2_cids if c in rs]
+        if avail_t2:
+            c4[task] = fmean(rs[c] for c in avail_t2)
+            t2_reps[task] = len(avail_t2)
+        avail_t2_ag = [c for c in t2_cids if c in ag]
+        if avail_t2_ag:
+            for fam in fam_t0:
+                vals = [_agent_ood_val(tag, e) for c in avail_t2_ag for e in ag[c] if e.get("model") == fam]
+                if vals:
+                    t2_fam[fam][task] = fmean(vals)  # type: ignore[arg-type]
+        if set(t2_cids) <= ag.keys():
+            p2[task] = _pool_best([e for c in t2_cids for e in ag[c]])
+
+    metric_lbl = {"at": "ln(max(1, ood_speedup)), invalid=1x", "ale": "private Elo", "ae": "sealed OOD score"}[tag]
+    return {
+        "metric": metric_lbl,
+        "coverage": coverage,
+        "t2_replicates_per_task": t2_reps,
+        "room_48call_2x2": {
+            "pure_selection_c2_minus_c1": _contrast(c2, c1),
+            "intra_family_comm_c3_minus_c1": _contrast(c3, c1),
+            "cross_family_comm_c4_minus_c2": _contrast(c4, c2),
+            "total_swarm_gap_c4_minus_c3": _contrast(c4, c3),
+            "did_interaction": _contrast(_difference(c4, c2), _difference(c3, c1)),
+        },
+        "pool_144call_9agent": {
+            "cross_vs_intra_comm_p2_minus_p1": _contrast(p2, p1),
+            "intra_comm_p1_minus_p0": _contrast(p1, p0),
+            "cross_comm_p2_minus_p0": _contrast(p2, p0),
+        },
+        "per_family_48call_lift": {
+            fam: {
+                "vs_t1_room_winner": _contrast(t2_fam[fam], t1_fam[fam]),
+                "vs_t0_solo_agent": _contrast(t2_fam[fam], t0_fam[fam]),
+            }
+            for fam in ("deepseek", "kimi", "glm")
+        },
+    }
+
+
+def run_decomp(results_dir: Path = REPO_ROOT / "runs/r0") -> dict[str, Any]:
+    """9-agent (3D+3K+3G) selection-vs-communication decomposition at 48-call and 144-call budgets."""
+    return {
+        "AlphaEvolve": _decomp_benchmark(results_dir, "ae", "task_name", ALPHAEVOLVE_16_TASKS),
+        "ALE-Bench": _decomp_benchmark(results_dir, "ale", "problem_id", ALE_SCALE8_TASKS),
+        "AlgoTune": _decomp_benchmark(results_dir, "at", "task_name", ALGOTUNE_SCALE12_NAMES),
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="three_axis",
-                        choices=("three_axis", "v3", "iso", "iso_audited", "forensics", "all"))
+                        choices=("three_axis", "decomp", "v3", "iso", "iso_audited", "forensics", "all"))
     parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "runs/r0",
-                        help="Input root for fresh three-axis comparisons only")
+                        help="Input root for fresh three-axis or decomp comparisons only")
     args = parser.parse_args()
     mode = args.mode
     if mode in ("v3", "all"):
@@ -563,6 +713,8 @@ if __name__ == "__main__":
         print(json.dumps(_iso_metrics(audited=True), indent=2, allow_nan=False))
     if mode in ("forensics", "all"):
         run_forensics()
+    if mode == "decomp":
+        print(json.dumps(run_decomp(args.results_dir), indent=2, allow_nan=False))
     if mode in ("three_axis", "all"):
         ta = run_three_axis(args.results_dir)
         print(json.dumps(ta, indent=2, allow_nan=False))

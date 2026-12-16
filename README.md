@@ -95,7 +95,7 @@ We adapt [Yang et al.’s effective channel count](https://arxiv.org/abs/2602.03
 
 At 12 × 4, cross-family code matches rose from **7.3% without a board to 52.1% with a board** on 29 paired tasks. Similarity alone cannot establish copying. The separate 28-task score comparison did not establish that sharing helped mixed teams more (`p = 0.162` after re-timing).
 
-[Mechanism data](results/v3_analysis/mechanisms_v3.json) · [How scores are computed](docs/GUIDE.md#reproducing-the-historical-comparisons)
+[Mechanism data](results/v3_analysis/mechanisms_v3.json) · [Selection vs. communication audit](results/v3_analysis/offline_decomposition_report.md) · [How scores are computed](docs/GUIDE.md#reproducing-the-historical-comparisons)
 
 </details>
 

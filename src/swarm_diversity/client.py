@@ -166,9 +166,6 @@ class OpenRouterClient:
         self._dispatch_locks = {k: asyncio.Lock() for k in MODELS}
         self._last_dispatch: dict[str, float] = {}
         self._rl_until: dict[str, float] = {}
-        self._rl_ts: dict[str, float] = {}
-        self._rl_dir = Path("/tmp/swarm_rl_state")
-        self._rl_dir.mkdir(parents=True, exist_ok=True)
         self._strip_stream_opts = False
         self._disable_stream = os.environ.get("SWARM_DISABLE_STREAMING", "0") == "1"
         self._max_usd, self._spent_usd, self._total_calls, self._rl_waits, self._err_retries = float(max_usd), 0.0, 0, 0, 0
@@ -219,25 +216,10 @@ class OpenRouterClient:
         await self._client.aclose()
 
     def _cooldown(self, m: str, set_wait: float | None = None) -> float:
-        p = self._rl_dir / f".rl_until_{m}"
-        now = time.time()
+        now = time.monotonic()
         if set_wait is not None:
-            until = now + min(set_wait, 25.0)
-            self._rl_until[m] = max(self._rl_until.get(m, 0.0), until)
-            try:
-                tmp = p.with_suffix(f".{os.getpid()}.tmp")
-                tmp.write_text(f"{until:.3f}", encoding="utf-8")
-                os.replace(tmp, p)
-            except Exception:
-                pass
+            self._rl_until[m] = max(self._rl_until.get(m, 0.0), now + min(set_wait, 25.0))
             return 0.0
-        if now - self._rl_ts.get(m, 0.0) >= 0.5:
-            self._rl_ts[m] = now
-            try:
-                if p.exists():
-                    self._rl_until[m] = max(self._rl_until.get(m, 0.0), float(p.read_text(encoding="utf-8").strip()))
-            except Exception:
-                pass
         return min(max(0.0, self._rl_until.get(m, 0.0) - now), 30.0)
 
     def _retry_after(self, resp: httpx.Response, body: str, attempt: int) -> float:
@@ -259,8 +241,9 @@ class OpenRouterClient:
         return dict(override) if override is not None else (dict(spec.reasoning) if spec.reasoning else None)
 
     async def _send_once(self, payload: dict[str, Any], use_stream: bool, t0: float) -> tuple[int, httpx.Response, str, str, str, str, dict[str, Any], str]:
+        body = msgspec.json.encode(payload)
         if use_stream:
-            async with self._client.stream("POST", self.chat_url, json=payload, headers=self._headers()) as resp:
+            async with self._client.stream("POST", self.chat_url, content=body, headers=self._headers()) as resp:
                 if resp.status_code != 200:
                     return resp.status_code, resp, (await resp.aread()).decode("utf-8", errors="ignore"), "", "", "", {}, ""
                 c_parts, r_parts, finish, provider, usage, serr = [], [], "", "", {}, ""
@@ -304,10 +287,10 @@ class OpenRouterClient:
                 if not finish and not serr:
                     serr = "Stream closed without a finish reason"
                 return 200, resp, serr, "".join(c_parts), "".join(r_parts), finish, usage, provider
-        resp = await self._client.post(self.chat_url, json=payload, headers=self._headers())
+        resp = await self._client.post(self.chat_url, content=body, headers=self._headers())
         if resp.status_code != 200:
             return resp.status_code, resp, resp.text, "", "", "", {}, ""
-        data = resp.json()
+        data = msgspec.json.decode(resp.content)
         if data.get("error"):
             return 200, resp, str(data["error"])[:240], "", "", "", data.get("usage") or {}, ""
         ch0 = (data.get("choices") or [{}])[0]

@@ -27,12 +27,7 @@ def select(args) -> list[Study]:
         default_bms = PRIMARY_FOCUSED_BENCHMARKS if args.preset in FOCUSED else TASKS
         return studies(args.preset, args.benchmarks or default_bms, args.tasks)
     bm = args.benchmark
-    if args.task_suite and args.task_suite not in {
-        "algotune": ("scale12", "all55"), "alebench": ("scale8", "fast25")
-    }.get(bm, ()):
-        raise ValueError("Task suite does not match benchmark")
-    default = SCALE if args.task_suite in ("scale8", "scale12") else TASKS
-    tasks = list(dict.fromkeys(args.tasks or default[bm]))
+    tasks = list(dict.fromkeys(args.tasks or TASKS[bm]))
     if unknown := set(tasks) - set(TASKS[bm]):
         raise ValueError(f"Unknown tasks for {bm}: {sorted(unknown)}")
     suite = args.suite or "v3_n3_r16"
@@ -101,7 +96,6 @@ def dispatch(args):
 def verify_repo() -> None:
     files = (
         "README.md", "docs/GUIDE.md",
-        "results/v3_analysis/offline_decomposition_report.md",
         "results/poc_ale5/poc_report.md",
         ".cursor/Dockerfile", ".cursor/environment.json",
         "scripts/setup_env.sh", "pyproject.toml",
@@ -133,7 +127,6 @@ def parse_args(argv=None):
     target.add_argument("--benchmark", choices=TASKS)
     ap.add_argument("--benchmarks", nargs="+", choices=TASKS)
     ap.add_argument("--suite", choices=sorted(SUITE_ID_MAP))
-    ap.add_argument("--task-suite", choices=["all55", "scale12", "fast25", "scale8"])
     ap.add_argument("--conditions", nargs="+", choices=CONDITIONS_BY_ID)
     ap.add_argument("--tasks", nargs="+")
     ap.add_argument("--out-dir", type=Path, help="Direct benchmark output directory")
@@ -159,8 +152,8 @@ def parse_args(argv=None):
         ap.error("--benchmarks is for presets only")
     if args.out_dir and args.results_dir:
         ap.error("Choose --out-dir or --results-dir")
-    if not args.benchmark and any((args.conditions, args.suite, args.out_dir, args.task_suite)):
-        ap.error("--suite, --conditions, --task-suite and --out-dir require --benchmark")
+    if not args.benchmark and any((args.conditions, args.suite, args.out_dir)):
+        ap.error("--suite, --conditions and --out-dir require --benchmark")
     if any(v is not None and v <= 0 for v in (args.max_output_tokens, args.cores, args.run_workers, args.concurrency)):
         ap.error("Token, core, worker and concurrency limits must be positive")
     if args.max_usd is not None and (not math.isfinite(args.max_usd) or args.max_usd < 0):

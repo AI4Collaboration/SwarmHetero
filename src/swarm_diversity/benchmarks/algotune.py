@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm_diversity.client import LLMResponse
-from swarm_diversity.config import ALGOTUNE_TASKS_DIR, ConditionSpec, RESULTS_DIR, TASKS_BY_NAME, TaskSpec
+from swarm_diversity.config import ALGOTUNE_TASKS_DIR, ConditionSpec, TASKS_BY_NAME, TaskSpec
 from swarm_diversity.fork_eval import ForkWorkerPool, fast_temp_dir
 from swarm_diversity.swarm import (
     SINGLE_THREAD_BLAS_ENV,
@@ -40,6 +40,7 @@ from swarm_diversity.swarm import (
 )
 
 CYTHON_SO_CACHE_DIR = Path("/tmp/bmk_cache/cython_so_cache")
+ALGOTUNE_DATASET_CACHE_DIR = Path("/tmp/bmk_cache/algotune_cache")
 _AT_POOL = ForkWorkerPool(max_total_servers=16)
 _CYTHON_COMPILE_SEM = threading.Semaphore(max(1, min(2, os.cpu_count() or 2)))
 _TIMING_PROTOCOL = "fresh_v2"
@@ -206,7 +207,7 @@ def _dataset_key(task_spec: TaskSpec) -> str:
 
 
 def build_or_load_dataset_cache(task_spec: TaskSpec, cache_dir: Path | None = None, core_id: int = 0, ref_repeats: int = 1) -> Path:
-    cdir = (cache_dir or (RESULTS_DIR / "cache")).resolve()
+    cdir = (cache_dir or ALGOTUNE_DATASET_CACHE_DIR).resolve()
     cdir.mkdir(parents=True, exist_ok=True)
     key = _dataset_key(task_spec)
     cp = cdir / f"{task_spec.name}_{_TIMING_PROTOCOL}_{key}_r{ref_repeats}_c{core_id}.json"
@@ -479,7 +480,7 @@ class AlgoTuneAdapter:
         self.dev_cache = dev_cache
         self.cpu_core = cpu_core
         self.dev_repeats, self.test_repeats, self.ood_repeats = dev_repeats, test_repeats, ood_repeats
-        self.cache_dir = cache_dir or (RESULTS_DIR / "cache")
+        self.cache_dir = cache_dir or ALGOTUNE_DATASET_CACHE_DIR
 
     def task_header(self) -> str:
         desc, src = _task_text(self.task_name)
@@ -543,19 +544,18 @@ class AlgoTuneAdapter:
             "cached_tokens": r.cached_tokens, "latency_s": r.latency_s, "finish_reason": r.finish_reason, "provider": r.provider,
         }
 
-    async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
-        inflight: dict[Any, asyncio.Task] = {}
-        return list(await asyncio.gather(*(
-            self.eval_one(round_idx, a, mid, r, inflight)
-            for a, (mid, r) in enumerate(zip(round_models, resps))
-        )))
-
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         tv, ts, ov, os_ = False, 1.0, False, 1.0
+        agent_bests = best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)
+        unique_cy = list(dict.fromkeys(
+            cy for s in (best, *agent_bests) if s and s.get("dev_valid") and (cy := (s.get("cython_code") or "").strip())
+        ))
+        cy_built = await asyncio.gather(*(asyncio.to_thread(precompile_cython, cy) for cy in unique_cy))
+        cy_map = {cy: res[1] for cy, res in zip(unique_cy, cy_built)}
         seen: dict[tuple[str, str], tuple[bool, float]] = {}
         if best and best.get("dev_valid") and best.get("code"):
-            cy_b = best.get("cython_code") or ""
-            _, so, _ = await asyncio.to_thread(precompile_cython, cy_b)
+            cy_b = (best.get("cython_code") or "").strip()
+            so = cy_map.get(cy_b)
             async with self.eval_lock:
                 et = await asyncio.to_thread(evaluate_solver, self.task_name, best["code"], "" if so else cy_b, "test", self.test_repeats, self.cpu_core, 45.0, self.cache_dir, so)
                 eo = await asyncio.to_thread(evaluate_solver, self.task_name, best["code"], "" if so else cy_b, "ood", self.ood_repeats, self.cpu_core, 45.0, self.cache_dir, so)
@@ -563,19 +563,19 @@ class AlgoTuneAdapter:
             ov, os_ = bool(eo.valid), float(eo.speedup) if eo.valid else 1.0
             seen[(best["code"], cy_b)] = (ov, os_)
         per_agent = []
-        for a, ba in enumerate(best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)):
+        for a, ba in enumerate(agent_bests):
             if ba is None:
                 per_agent.append({
                     "agent_idx": a, "model": cond.roster[a], "dev_valid": False,
                     "dev_score": None, "round_idx": -1, "ood_valid": False, "ood_score": 1.0,
                 })
                 continue
-            cy_a = ba.get("cython_code") or ""
+            cy_a = (ba.get("cython_code") or "").strip()
             key = (ba["code"], cy_a)
             if key in seen:
                 aov, aos = seen[key]
             else:
-                _, so_a, _ = await asyncio.to_thread(precompile_cython, cy_a)
+                so_a = cy_map.get(cy_a)
                 async with self.eval_lock:
                     eo_a = await asyncio.to_thread(evaluate_solver, self.task_name, ba["code"], "" if so_a else cy_a, "ood", self.ood_repeats, self.cpu_core, 45.0, self.cache_dir, so_a)
                 aov, aos = bool(eo_a.valid), float(eo_a.speedup) if (eo_a.valid and math.isfinite(eo_a.speedup)) else 1.0
@@ -590,7 +590,7 @@ class AlgoTuneAdapter:
             "timing_protocol": _TIMING_PROTOCOL,
             "timing_repeats": {"dev": self.dev_repeats, "test": self.test_repeats, "ood": self.ood_repeats},
             "condition_id": cond.condition_id, "k_families": cond.k_families, "swarm_size": cond.swarm_size,
-            "mode": cond.mode, "roster": list(cond.round_roster or cond.roster), "rounds": cond.rounds,
+            "mode": cond.mode, "roster": list(cond.roster), "rounds": cond.rounds,
             "total_calls": len(steps), "total_usd": sum(s["estimated_usd"] for s in steps), "wall_time_s": wall_s,
             "best_dev_valid": bool(best and best.get("dev_valid")), "best_dev_speedup": best["dev_speedup"] if best else 1.0,
             "best_valid_test": tv, "test_speedup": ts, "best_valid_ood": ov, "ood_speedup": os_,

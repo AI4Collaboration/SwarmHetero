@@ -14,7 +14,7 @@ from swarm_diversity.archive import (
     load_summaries, summary, write_archive,
 )
 from swarm_diversity.config import (
-    ADRS_4_TASKS, ALE_25_FAST_TASKS, ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, ALPHAEVOLVE_16_TASKS,
+    ADRS_4_TASKS, ALE_SCALE8_TASKS, ALGOTUNE_SCALE12_NAMES, ALPHAEVOLVE_16_TASKS,
     CONDITIONS_BY_ID, MODELS, PROMPT_POSTURES, SUITE_ID_MAP, TASKS_BY_NAME,
 )
 from swarm_diversity.progress import RunJournal, digest
@@ -22,9 +22,9 @@ from swarm_diversity.protocol import resolve_chat_completions_url, resolve_model
 
 TASKS = {
     "adrs": ADRS_4_TASKS, "alphaevolve": ALPHAEVOLVE_16_TASKS,
-    "algotune": list(TASKS_BY_NAME), "alebench": ALE_25_FAST_TASKS,
+    "algotune": ALGOTUNE_SCALE12_NAMES, "alebench": ALE_SCALE8_TASKS,
 }
-SCALE = {**TASKS, "algotune": ALGOTUNE_SCALE12_NAMES, "alebench": ALE_SCALE8_TASKS}
+SCALE = TASKS
 SHORT = dict(adrs="adrs", alphaevolve="ae", algotune="at", alebench="ale")
 AXES = {
     "neutral": "v3_n3_r16", "decode": "v3_n3r16_decode",

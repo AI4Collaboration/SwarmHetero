@@ -13,6 +13,11 @@ from typing import IO
 from swarm_diversity.protocol import LLMResponse
 from swarm_diversity.config import ConditionSpec
 
+try:
+    import msgspec
+except ImportError:
+    msgspec = None
+
 
 def acquire_runner_lock(out_dir: Path, label: str) -> IO[str]:
     import fcntl
@@ -33,10 +38,17 @@ def digest(value) -> str:
 
 def atomic_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if msgspec is not None:
+        try:
+            payload = msgspec.json.encode(value)
+        except (TypeError, ValueError, OverflowError):
+            payload = json.dumps(value, ensure_ascii=False).encode()
+    else:
+        payload = json.dumps(value, ensure_ascii=False).encode()
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         tmp = Path(handle.name)
         try:
-            handle.write(json.dumps(value, ensure_ascii=False).encode())
+            handle.write(payload)
             handle.flush()
             os.replace(tmp, path)
         finally:
@@ -58,7 +70,8 @@ class RunJournal:
         self.finished = directory / ".records" / f"{key}.json"
 
     def _read(self, file: Path):
-        data = json.loads(file.read_bytes())
+        raw = file.read_bytes()
+        data = msgspec.json.decode(raw) if msgspec is not None else json.loads(raw)
         if data["protocol"] != self.protocol:
             raise ValueError(f"Checkpoint configuration mismatch: {file}")
         return data["value"]

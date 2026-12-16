@@ -59,7 +59,6 @@ def iter_jsonl_records(path: Path) -> Iterator[dict[str, Any]]:
 
 
 def encode_record(record: dict) -> bytes:
-    # Match the existing JSONL representation, including nonfinite legacy values.
     return (json.dumps(record) + "\n").encode()
 
 

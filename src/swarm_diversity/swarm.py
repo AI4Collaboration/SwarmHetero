@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 
 import numpy as np
 
-from swarm_diversity.archive import count_transport_errors, iter_jsonl_records, write_deterministic_gz
+from swarm_diversity.archive import iter_jsonl_records, write_deterministic_gz
 from swarm_diversity.config import ConditionSpec, PROMPT_POSTURES
-from swarm_diversity.progress import RunJournal, acquire_runner_lock
+from swarm_diversity.progress import RunJournal
 from swarm_diversity.protocol import LLMResponse
 
 if TYPE_CHECKING:
@@ -48,31 +48,6 @@ def candidate_env() -> dict[str, str]:
     }
 
 
-def load_completed_keys(out_dir: Path, task_key: str) -> set[tuple[str, str]]:
-    return {
-        (r["condition_id"], r[task_key])
-        for fn in ("runs.jsonl.gz", "runs.jsonl")
-        for r in iter_jsonl_records(out_dir / fn)
-        if r.get("condition_id") and r.get(task_key)
-    }
-
-
-def compress_run_dir_deterministic(out_dir: Path, task_key: str) -> Path | None:
-    dedup: dict[tuple[str, str], dict[str, Any]] = {}
-    for fn in ("runs.jsonl.gz", "runs.jsonl"):
-        for rec in iter_jsonl_records(out_dir / fn):
-            k = (rec.get("condition_id"), rec.get(task_key))
-            if k[0] and k[1]:
-                prev = dedup.get(k)
-                if prev is None or count_transport_errors(rec) < count_transport_errors(prev):
-                    dedup[k] = rec
-    if not dedup:
-        return None
-    gz = out_dir / "runs.jsonl.gz"
-    write_deterministic_gz(gz, (dedup[k] for k in sorted(dedup)))
-    return gz
-
-
 def run_subprocess_pgrp(
     cmd: list[str], *, input_text: str | None = None, timeout: float = 30.0,
     env: dict[str, str] | None = None, cwd: str | Path | None = None,
@@ -94,14 +69,6 @@ def run_subprocess_pgrp(
     finally:
         try: os.killpg(proc.pid, signal.SIGKILL)
         except OSError: pass
-
-
-async def eval_unique_async(items: Sequence[Any], fn: Callable[[Any], Any]) -> list[Any]:
-    """Deduplicate identical candidates within a round before running async evaluations."""
-    uniq = list(dict.fromkeys(items))
-    vals = await asyncio.gather(*(fn(u) for u in uniq))
-    table = dict(zip(uniq, vals))
-    return [table[x] for x in items]
 
 
 class EvaluationFlights:
@@ -262,12 +229,20 @@ def extract_cpp_features(code: str) -> Counter[str]:
     return Counter(_extract_cpp_cached(code))
 
 
-def extract_text_features(text: str) -> Counter[str]:
+@lru_cache(maxsize=2048)
+def _extract_text_cached(text: str) -> dict[str, int]:
     toks = [t for t in _RE_WORD.findall(text.lower()) if t not in _STOP]
-    feats = Counter(toks)
+    feats: dict[str, int] = {}
+    for t in toks:
+        feats[t] = feats.get(t, 0) + 1
     for a, b in zip(toks, toks[1:]):
-        feats[f"{a}_{b}"] += 1
+        k = f"{a}_{b}"
+        feats[k] = feats.get(k, 0) + 1
     return feats
+
+
+def extract_text_features(text: str) -> Counter[str]:
+    return Counter(_extract_text_cached(text))
 
 
 def effective_channel_count(feature_bags: Sequence[Counter[str] | dict[str, int]]) -> tuple[float, float]:
@@ -518,7 +493,6 @@ def compute_emergent_swarm_metrics(
 
     r2 = [(i, s) for i, s in enumerate(steps) if int(s["round_idx"]) >= 2]
     pm = xfm = fp = xfp = hyb = r2c = 0
-    relay = len(roster) == 1
     for i, s in r2:
         ai, fi = int(s["agent_idx"]), fam(s)
         pars = [p for p in (s.get("parent_agents") or []) if 0 <= p < len(roster) and p != ai]
@@ -533,7 +507,7 @@ def compute_emergent_swarm_metrics(
             priors = [(float(row[q]), a_q, f_q) for q, (r_q, a_q, f_q) in enumerate(v_meta) if r_q < sr]
             if priors:
                 sim, peer, family = max(priors)
-                if sim >= 0.65 and (peer != ai or (relay and family != fi)):
+                if sim >= 0.65 and peer != ai:
                     fp += 1
                     xfp += int(family != fi)
                 hyb += int(len({a for sv, a, _ in priors if sv >= 0.60}) >= 2)
@@ -550,7 +524,7 @@ def compute_emergent_swarm_metrics(
             priors = [(_cosine_bag(cb, fc[v_i[q]]), a_q, f_q) for q, (r_q, a_q, f_q) in enumerate(v_meta) if r_q < br]
         if priors:
             sv, ta, tf = max(priors)
-            if sv >= 0.65 and (ta != ai or (relay and tf != fi)):
+            if sv >= 0.65 and ta != ai:
                 cfp, cxf = True, tf != fi
 
     return {
@@ -558,7 +532,7 @@ def compute_emergent_swarm_metrics(
         "k_star_ast_all": effective_channel_count([fc[i] for i in c_i])[0],
         "k_star_ast_valid": effective_channel_count([fc[i] for i in v_i])[0],
         "k_star_ast_invalid": effective_channel_count([fc[i] for i in iv_i])[0],
-        "k_star_notes": effective_channel_count([extract_text_features(t) for t in notes])[0],
+        "k_star_notes": effective_channel_count([_extract_text_cached(t) for t in notes])[0],
         "rho_persist": rho_persist,
         **k_by_r,
         "valid_code_rate": len(v_i) / max(len(c_i), 1), "n_code_steps": len(c_i), "n_chat_only_steps": len(steps) - len(c_i),
@@ -583,7 +557,7 @@ class BenchmarkAdapter(Protocol):
     def task_header(self) -> str: ...
     def rank_key(self, step: dict[str, Any]) -> Any: ...
     def turn_suffix(self) -> str: ...
-    async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]: ...
+    async def eval_one(self, round_idx: int, agent_idx: int, mid: str, r: LLMResponse, inflight: dict[Any, asyncio.Task]) -> dict[str, Any]: ...
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]: ...
 
 
@@ -663,12 +637,6 @@ class OpenEndedAdapter:
         res = await task
         return self._build_step(round_idx, agent_idx, mid, r, code, res)
 
-    async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
-        codes = [extract_python_block(r.content, self._marker) for r in resps]
-        evals = await eval_unique_async(codes, lambda c: self._eval(c, False))
-        return [self._build_step(round_idx, a, mid, r, code, res)
-                for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals))]
-
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         agent_bests = best_steps_by_agent(steps, len(cond.roster), self.valid_key, self.rank_key)
         unique_codes = list(dict.fromkeys(
@@ -697,7 +665,7 @@ class OpenEndedAdapter:
         return {
             "benchmark": self.benchmark, "task_name": self.task_name, "domain": self.domain,
             "condition_id": cond.condition_id, "k_families": cond.k_families, "swarm_size": cond.swarm_size,
-            "mode": cond.mode, "roster": list(cond.round_roster or cond.roster), "rounds": cond.rounds,
+            "mode": cond.mode, "roster": list(cond.roster), "rounds": cond.rounds,
             "total_calls": len(steps), "total_usd": sum(s["estimated_usd"] for s in steps), "wall_time_s": wall_s,
             "best_dev_valid": bool(best and best.get("dev_valid")), "best_dev_score": best["dev_score"] if best else 0.0,
             "sealed_valid": sv, "sealed_score": ssc, "best_agent_idx": best["agent_idx"] if best else -1,
@@ -756,7 +724,6 @@ async def run_swarm(
             if response.finish_reason == "http_error" or attempt == transport_retries:
                 raise RuntimeError(f"Transport failure in round {r}, agent {a}; saved successful replies")
 
-    eval_one_fn = getattr(adapter, "eval_one", None)
     for r_idx in range(len(board) // n_agents + 1, cond.rounds + 1):
         r_models = [cond.model_for(r_idx, a) for a in range(n_agents)]
         prompts = []
@@ -773,40 +740,28 @@ async def run_swarm(
                 tail += f"\n\nYou are Agent {a} (of {n_agents}: Agent 0 to Agent {n_agents - 1})."
             prompts.append(f"{header}\n\n{view}{tail}\n\nRound {r_idx}/{cond.rounds} — Agent {a}: Make your contribution now{adapter.turn_suffix()}.")
 
-        if callable(eval_one_fn):
-            # Stream-pipeline: evaluate each agent immediately when its LLM call returns
-            # while slower peers are still streaming, preserving the exact round barrier.
-            inflight: dict[Any, asyncio.Task] = {}
+        # Stream-pipeline: evaluate each agent immediately when its LLM call returns
+        # while slower peers are still streaming, preserving the exact round barrier.
+        inflight: dict[Any, asyncio.Task] = {}
 
-            async def _req_and_eval(a: int, mid: str, prompt: str) -> tuple[LLMResponse, dict[str, Any]]:
-                resp = await request(r_idx, a, prompt)
-                step = await eval_one_fn(r_idx, a, mid, resp, inflight)
-                return resp, step
+        async def _req_and_eval(a: int, mid: str, prompt: str) -> tuple[LLMResponse, dict[str, Any]]:
+            resp = await request(r_idx, a, prompt)
+            step = await adapter.eval_one(r_idx, a, mid, resp, inflight)
+            return resp, step
 
-            jobs = [asyncio.create_task(_req_and_eval(a, r_models[a], prompts[a])) for a in range(n_agents)]
-            try:
-                pairs = await asyncio.gather(*jobs)
-            except BaseException:
-                for job in jobs:
-                    job.cancel()
-                for t in inflight.values():
-                    t.cancel()
-                await asyncio.gather(*jobs, *inflight.values(), return_exceptions=True)
-                raise
-            replies.clear()
-            resps = [p[0] for p in pairs]
-            round_steps = [p[1] for p in pairs]
-        else:
-            jobs = [asyncio.create_task(request(r_idx, a, prompts[a])) for a in range(n_agents)]
-            try:
-                resps = await asyncio.gather(*jobs)
-            except BaseException:
-                for job in jobs:
-                    job.cancel()
-                await asyncio.gather(*jobs, return_exceptions=True)
-                raise
-            replies.clear()
-            round_steps = await adapter.eval_round(r_idx, r_models, resps)
+        jobs = [asyncio.create_task(_req_and_eval(a, r_models[a], prompts[a])) for a in range(n_agents)]
+        try:
+            pairs = await asyncio.gather(*jobs)
+        except BaseException:
+            for job in jobs:
+                job.cancel()
+            for t in inflight.values():
+                t.cancel()
+            await asyncio.gather(*jobs, *inflight.values(), return_exceptions=True)
+            raise
+        replies.clear()
+        resps = [p[0] for p in pairs]
+        round_steps = [p[1] for p in pairs]
         if [st["agent_idx"] for st in round_steps] != list(range(n_agents)):
             raise ValueError("Evaluator returned missing or out-of-order agents")
         for st in round_steps:

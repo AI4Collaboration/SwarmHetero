@@ -32,7 +32,7 @@ from swarm_diversity.client import LLMResponse
 from swarm_diversity.config import ConditionSpec
 from swarm_diversity.fork_eval import fast_temp_dir
 from swarm_diversity.swarm import (
-    EvaluationFlights, best_steps_by_agent, candidate_env, eval_unique_async,
+    EvaluationFlights, best_steps_by_agent, candidate_env,
     extract_cpp_features, parse_swarm_metadata,
 )
 
@@ -691,13 +691,6 @@ class ALEBenchAdapter:
             res = await task
         return self._build_step(round_idx, agent_idx, mid, r, code, res)
 
-    async def eval_round(self, round_idx: int, round_models: list[str], resps: list[LLMResponse]) -> list[dict[str, Any]]:
-        codes = [extract_cpp_code(r.content) if ("```" in (r.content or "") or "#include" in (r.content or "")) else "" for r in resps]
-        empty_res = ALEEvalResult(False, False, 0, len(self.prob.pub_case_files), 0, 0.0, 0.0, 0.0, "No code (coordinate_only)")
-        evals = await eval_unique_async(codes, lambda c: self._run(c) if c.strip() else asyncio.sleep(0, result=empty_res))
-        return [self._build_step(round_idx, a, mid, r, code, res)
-                for a, (mid, r, code, res) in enumerate(zip(round_models, resps, codes, evals))]
-
     async def finalize(self, cond: ConditionSpec, steps: list[dict[str, Any]], best: dict[str, Any] | None, emergent: dict[str, Any], wall_s: float) -> dict[str, Any]:
         p = self.prob
         lr = p.standings.n_humans
@@ -729,7 +722,7 @@ class ALEBenchAdapter:
         return {
             "benchmark": "ale_bench", "problem_id": p.problem_id, "is_lite": p.is_lite, "problem_type": p.problem_type, "score_type": p.score_type,
             "condition_id": cond.condition_id, "k_families": cond.k_families, "swarm_size": cond.swarm_size, "mode": cond.mode,
-            "roster": list(cond.round_roster or cond.roster), "rounds": cond.rounds, "total_calls": len(steps),
+            "roster": list(cond.roster), "rounds": cond.rounds, "total_calls": len(steps),
             "total_usd": sum(s["estimated_usd"] for s in steps), "wall_time_s": wall_s,
             "best_pub_ac": best["pub_ac_count"] if best else 0, "best_pub_n": len(p.pub_case_files),
             "best_pub_score": best["pub_overall_score"] if best else 0, "best_pub_mean_ac": best["pub_mean_ac_score"] if best else 0.0,

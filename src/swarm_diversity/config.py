@@ -1,4 +1,4 @@
-"""SwarmHetero configuration: three-family roster, benchmark task lists, and N=3 x R=16 suites."""
+"""SwarmHetero configuration: three-family roster, active focus tasks, and N=3 x R=16 suites."""
 
 from __future__ import annotations
 
@@ -49,42 +49,22 @@ class TaskSpec:
 
 
 _ALGOTUNE_SPEC_TABLE: tuple[tuple[str, str, int, int], ...] = (
-    ("graph_coloring_assign", "Discrete Opt", 24, 34), ("multi_dim_knapsack", "Discrete Opt", 60, 90),
-    ("max_clique_cpsat", "Discrete Opt", 14, 20), ("graph_isomorphism", "Graphs", 180, 320),
-    ("articulation_points", "Graphs", 600, 1200), ("minimum_volume_ellipsoid", "Convex Opt", 18, 30),
-    ("cvar_projection", "Convex Opt", 10, 16), ("sparse_pca", "Convex/ML", 350, 700),
-    ("ode_stiff_robertson", "ODE/PDE", 30, 100), ("feedback_controller_design", "Control/SDP", 10, 16),
-    ("psd_cone_projection", "Matrix Ops", 350, 595), ("randomized_svd", "Matrix Ops", 500, 850),
-    ("generalized_eigenvalues_real", "Matrix Ops", 500, 850), ("chebyshev_center", "Convex Opt", 120, 204),
-    ("water_filling", "Convex Opt", 500, 850), ("power_control", "Convex Opt", 30, 51),
-    ("robust_linear_program", "Convex Opt", 5, 9), ("set_cover", "Discrete Opt", 45, 62),
-    ("max_independent_set_cpsat", "Discrete Opt", 14, 19), ("communicability", "Graphs", 350, 595),
-    ("edge_expansion", "Graphs", 3000, 5100), ("minimum_spanning_tree", "Graphs", 200, 340),
-    ("convolve2d_full_fill", "Signal Proc", 5, 7), ("correlate2d_full_fill", "Signal Proc", 5, 7),
-    ("ode_brusselator", "ODE/PDE", 80, 150), ("ode_hodgkinhuxley", "ODE/PDE", 8, 16),
-    ("pde_burgers1d", "ODE/PDE", 8, 14), ("wasserstein_dist", "Statistics", 12000, 24000),
-    ("polynomial_real", "Numerical", 350, 595), ("kalman_filter", "Control/SDP", 10, 18),
-    ("cholesky_factorization", "Matrix Ops", 600, 1020), ("qr_factorization", "Matrix Ops", 350, 595),
-    ("svd", "Matrix Ops", 200, 340), ("eigenvectors_real", "Matrix Ops", 350, 595),
-    ("eigenvalues_real", "Matrix Ops", 250, 425), ("matrix_exponential", "Matrix Ops", 200, 340),
-    ("procrustes", "Matrix Ops", 300, 510), ("fft_cmplx_scipy_fftpack", "Signal Proc", 512, 870),
-    ("dct_type_I_scipy_fftpack", "Signal Proc", 512, 870), ("firls", "Signal Proc", 500, 850),
-    ("upfirdn1d", "Signal Proc", 100, 170), ("rotate_2d", "Signal Proc", 400, 680),
-    ("dijkstra_from_indices", "Graphs", 1000, 1700), ("pagerank", "Graphs", 1000, 1700),
-    ("max_flow_min_cost", "Graphs", 30, 51), ("graph_laplacian", "Graphs", 1200, 2040),
-    ("min_weight_assignment", "Discrete Opt", 350, 595), ("tsp", "Discrete Opt", 12, 20),
-    ("voronoi_diagram", "Geometry", 1000, 1700), ("lasso", "Convex/ML", 150, 255),
-    ("group_lasso", "Convex/ML", 30, 51), ("qp", "Convex Opt", 120, 204),
-    ("lp_box", "Convex Opt", 120, 204), ("markowitz", "Convex Opt", 120, 204),
-    ("ode_lorenz96_nonchaotic", "ODE/PDE", 30, 51),
+    ("graph_coloring_assign", "Discrete Opt", 24, 34),
+    ("multi_dim_knapsack", "Discrete Opt", 60, 90),
+    ("minimum_volume_ellipsoid", "Convex Opt", 18, 30),
+    ("sparse_pca", "Convex/ML", 350, 700),
+    ("ode_stiff_robertson", "ODE/PDE", 30, 100),
+    ("set_cover", "Discrete Opt", 45, 62),
+    ("communicability", "Graphs", 350, 595),
+    ("convolve2d_full_fill", "Signal Proc", 5, 7),
+    ("cholesky_factorization", "Matrix Ops", 600, 1020),
+    ("max_flow_min_cost", "Graphs", 30, 51),
+    ("lasso", "Convex/ML", 150, 255),
+    ("qp", "Convex Opt", 120, 204),
 )
-ALGOTUNE_55_TASKS: list[TaskSpec] = [TaskSpec(*row) for row in _ALGOTUNE_SPEC_TABLE]
-ALGOTUNE_SCALE12_NAMES: list[str] = [
-    "graph_coloring_assign", "multi_dim_knapsack", "minimum_volume_ellipsoid", "sparse_pca",
-    "ode_stiff_robertson", "set_cover", "communicability", "convolve2d_full_fill",
-    "cholesky_factorization", "max_flow_min_cost", "lasso", "qp",
-]
-TASKS_BY_NAME: dict[str, TaskSpec] = {t.name: t for t in ALGOTUNE_55_TASKS}
+ALGOTUNE_12_TASKS: list[TaskSpec] = [TaskSpec(*row) for row in _ALGOTUNE_SPEC_TABLE]
+ALGOTUNE_SCALE12_NAMES: list[str] = [t.name for t in ALGOTUNE_12_TASKS]
+TASKS_BY_NAME: dict[str, TaskSpec] = {t.name: t for t in ALGOTUNE_12_TASKS}
 
 ADRS_4_TASKS: list[str] = ["adrs_cant_be_late", "adrs_cloudcast", "adrs_llm_sql", "adrs_txn_scheduling"]
 
@@ -95,12 +75,7 @@ ALPHAEVOLVE_16_TASKS: list[str] = [
     "ae_uncertainty_hermite", "ae_kissing_9d", "ae_cap_set_f3_6", "ae_extremal_girth5",
 ]
 
-ALE_25_FAST_TASKS: list[str] = [
-    "ahc002", "ahc006", "ahc009", "ahc010", "ahc004", "ahc005", "ahc007", "ahc012", "ahc021",
-    "ahc024", "ahc026", "ahc028", "ahc032", "ahc034", "ahc039", "ahc041", "ahc042", "ahc044",
-    "ahc046", "ahc015", "ahc027", "ahc001", "ahc003", "ahc008", "ahc020",
-]
-ALE_SCALE8_TASKS: list[str] = ALE_25_FAST_TASKS[:8]
+ALE_SCALE8_TASKS: list[str] = ["ahc002", "ahc006", "ahc009", "ahc010", "ahc004", "ahc005", "ahc007", "ahc012"]
 
 
 @dataclass(frozen=True)
@@ -113,7 +88,6 @@ class ConditionSpec:
     rounds: int = 16
     group_tag: str = ""
     temperatures: tuple[float, ...] = ()
-    round_roster: tuple[str, ...] = ()
     prompt_postures: tuple[str, ...] = ()
 
     def get_temperatures(self) -> tuple[float, ...]:
@@ -123,8 +97,6 @@ class ConditionSpec:
         return self.prompt_postures or ("",) * len(self.roster)
 
     def model_for(self, round_idx: int, agent_idx: int) -> str:
-        if self.round_roster:
-            return self.round_roster[(round_idx - 1 + agent_idx) % len(self.round_roster)]
         return self.roster[agent_idx]
 
 

@@ -58,5 +58,5 @@ Only execute model-generated code on isolated disposable workers; `candidate_env
 |---|---|---:|---|
 | **ADRS** | UC Berkeley SkyLab (2025), [arXiv:2512.14806](https://arxiv.org/abs/2512.14806) | 4 | AWS Spot traces, multi-cloud broadcast, KV-cache SQL reordering, DB txn scheduling; dev -> unseen workloads. |
 | **AlphaEvolve** | Google DeepMind (2025), [arXiv:2506.13131](https://arxiv.org/abs/2506.13131) | 16 | Exact mathematical construction verifiers; dev `n` -> larger sealed `ood_n` + fresh seed. |
-| **AlgoTune** | NeurIPS 2025 D&B, [arXiv:2507.15887](https://arxiv.org/abs/2507.15887) | 55 (12 focus) | Single-core pinned `fresh_v2` single-shot timing vs. reference `solve` with exact `is_solution` checks. |
-| **ALE-Bench** | NeurIPS 2025 D&B, [arXiv:2506.09050](https://arxiv.org/abs/2506.09050) | 25 (8 focus) | C++20 (`g++ -O2`) on official AtCoder Heuristic Contest tasks with native Rust judges and official private Elo. |
+| **AlgoTune** | NeurIPS 2025 D&B, [arXiv:2507.15887](https://arxiv.org/abs/2507.15887) | 12 | Single-core pinned `fresh_v2` single-shot timing vs. reference `solve` with exact `is_solution` checks. |
+| **ALE-Bench** | NeurIPS 2025 D&B, [arXiv:2506.09050](https://arxiv.org/abs/2506.09050) | 8 | C++20 (`g++ -O2`) on official AtCoder Heuristic Contest tasks with native Rust judges and official private Elo. |

@@ -13,7 +13,6 @@ dependencies = [
     "numpy",
     "scipy",
     "httpx",
-    "h2",
     "isal>=1.9.1",
     "msgspec>=0.23.0",
 ]

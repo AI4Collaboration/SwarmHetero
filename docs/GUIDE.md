@@ -29,7 +29,7 @@ Stages share `runs/r0/v3_three_axis_*`, so earlier completed runs are automatica
 - **Uniform `max_tokens = 65536`:** In the 5-task ALE-Bench POC (`1,200` calls), all 57 calls hitting the old `128k/131k` ceiling produced `0/57` valid submissions while stretching tail latency past 2 hours. Unifying at `65,536` preserves 95-100% of valid completions and balances output budget across families.
 - **Unified `shared_full` board (`board = shared_full_v1`):** Displays all top 3 distinct verified solutions in full (up to 24,000 chars each, no secondary-code dropping) and full 1,200-char notes, while keeping the system prompt, task header, and shared board byte-identical across peers (placing agent identity, failure feedback, and any posture at the tail) to maximize provider KV-prefix cache hits.
 - **Per-agent held-out OOD (`per_agent_ood`):** `finalize()` locally evaluates each agent's own best-dev code (deduplicated by code hash and run in parallel) with zero extra LLM calls. This unlocks exact 27-triplet `C2`, 9-agent full pools `P0/P1/P2`, and single-family OOD lift via `analysis decomp`.
-- **Stream reliability & concurrency:** Default OpenRouter per-model concurrency caps are `48` with AIMD backoff on HTTP 429, `480s` total request cap, and a `180s` SSE token-stall watchdog.
+- **Stream reliability & concurrency:** Default OpenRouter per-model concurrency caps are `48` with AIMD backoff on HTTP 429, `1500s` total request cap, and a `180s` SSE token-stall watchdog.
 
 ## 3. Setup, preview, execute, and analyze
 

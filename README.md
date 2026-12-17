@@ -8,19 +8,19 @@
 - **Unified `shared_full` board:** Shows all top 3 distinct verified solutions in full (up to 24,000 chars each) and full 1,200-char peer notes while keeping the system prompt, task header, and board byte-identical across peers for KV-prefix cache hits.
 - **Primary benchmarks:** `AlphaEvolve-16` + `ALE-Bench-8` (optional `AlgoTune-12` under `fresh_v2` single-shot timing and `ADRS-4`).
 
-## Gate 1 POC findings ([full report](results/poc_ale5/poc_report.md))
+## Gate 1 POC & Step A findings ([full report](results/poc_ale5/poc_report.md))
 
-On the canonical 5-task ALE-Bench prefix (`ahc002`, `ahc006`, `ahc009`, `ahc010`, `ahc004`; 25 runs, 1,200 calls, `$82.46` saved-record spend, `0` HTTP 429s):
+On the canonical 5-task ALE-Bench prefix (`ahc002`, `ahc006`, `ahc009`, `ahc010`, `ahc004`; `$122.80` total spent across Gate 1 + Step A, `$875.27` remaining):
 
 - **Pure selection without communication (`C2 - C1`, exact 27-triplet regrouping of isolated `T0`):** **+91.5 Elo** (`2447.0` vs. `2355.5`, **5W-0L**, `p = 0.0625`).
-- **Protocol bug fixed:** The previous `compact` default (`code_budget = 18000`, `max_note_chars = 320`) dropped secondary solutions on **143/146 (97.9%)** of ALE-Bench rounds and **84.3%** of AlphaEvolve rounds, reducing `compact` `DKG` to `2309.0` Elo vs. `2757.0` in prior `full`-board runs.
-- **Runtime optimizations applied:** Unified `shared_full` board, uniform `max_tokens=65536` (eliminating `57/1200` zero-AC `128k` runaway loops), HTTP/2 + `msgspec` fast-path serialization, per-model concurrency `48` with AIMD, `180s` SSE token-stall watchdog (`480s` cap), and parallel deduplicated `per_agent_ood` finalization.
+- **`compact` truncation bug fixed:** Old `compact` (`code_budget = 18000`) dropped secondary solutions on **143/146 (97.9%)** of ALE-Bench rounds (and **84.3%** of AlphaEvolve rounds), giving `2309.0` Elo.
+- **Step A (`shared_full` full-top-3 board) triggered the stop/pivot gate:** `shared_full` restored peer communication (`73-90%` note rate, `29-60%` citations) and beat `C2` on 3/5 tasks (`ahc002 +112`, `ahc009 +51`, `ahc004 +316`), yet mean Elo (`2367.5`) still trailed no-comm `C2` (`2447.0`, `-79.5` Elo) due to premature 3-agent convergence (`ahc006`) and public-5-seed overfitting (`ahc010`, `-624` Elo).
+- **Runtime optimizations applied:** Unified `shared_full` board, uniform `max_tokens=65536`, dedicated HTTP/1.1 SSE pooling + `msgspec` fast-path serialization, optional `SWARM_PROVIDER_ORDER` routing, per-model concurrency `48` with AIMD, `180s` SSE token-stall watchdog, and parallel deduplicated `per_agent_ood` finalization.
 
-## Next-step plan
+## Next-step options (within remaining `$875` balance)
 
-1. **Step A (`~$38`, 10 runs):** Re-run the 2 `DKG` rooms (`DKG` + `DKG_REP1`) on the same 5 ALE-Bench tasks under `shared_full` into `runs/r1_shared` to verify recovery against `C2 = 2447.0`.
-2. **Step B (`~$190-210`, gated on Step A):** Complete `decomp_full` (`T0 / T1 / T2`) on all 8 ALE-Bench tasks for 48-call `C1..C4` (`DiD`) and 144-call `P0/P1/P2` (`P2 - P1`).
-3. **Step C (`~$200` + `~$280`, gated):** Run single-family Prompt and Temperature substitution on `ALE-Bench-8`, then transfer to `AlphaEvolve-16`.
+1. **Option 1 — Test `decomp` on deterministic `AlphaEvolve` (no 5-seed dev overfitting):** Run 5-6 canonical AlphaEvolve tasks (`~$55-65`) to test whether `shared_full` `DKG` beats `C2` when the dev verifier is exact rather than a noisy 5-seed sample.
+2. **Option 2 — Test intermittent / island communication on ALE-Bench:** Keep the same 9-agent (`3D+3K+3G`) setup but sync across families every 4 rounds (instead of every round) so heterogeneous agents retain branch diversity and avoid collapsing onto 5-seed dev hacks.
 
 ## Quickstart
 

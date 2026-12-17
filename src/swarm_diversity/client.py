@@ -121,7 +121,7 @@ class OpenRouterClient:
         self,
         max_concurrency: int | None = None,
         max_usd: float = 1200.0,
-        timeout_s: float = 480.0,
+        timeout_s: float = 1500.0,
         base_url: str | None = None,
         api_key: str | None = None,
         *,
@@ -168,17 +168,13 @@ class OpenRouterClient:
         self._rl_until: dict[str, float] = {}
         self._strip_stream_opts = False
         self._disable_stream = os.environ.get("SWARM_DISABLE_STREAMING", "0") == "1"
+        raw_order = [p.strip() for p in os.environ.get("SWARM_PROVIDER_ORDER", "").split(",") if p.strip()]
+        self._provider_cfg = {"order": raw_order, "allow_fallbacks": True} if (self.is_openrouter and raw_order) else None
         self._max_usd, self._spent_usd, self._total_calls, self._rl_waits, self._err_retries = float(max_usd), 0.0, 0, 0, 0
         self._max_total_s = float(timeout_s)
         self._stall_s = float(stall_s)
         self._budget = asyncio.Condition()
-        try:
-            import h2  # noqa: F401
-            use_h2 = True
-        except ImportError:
-            use_h2 = False
         self._client = httpx.AsyncClient(
-            http2=use_h2,
             timeout=httpx.Timeout(connect=20.0, read=180.0, write=45.0, pool=60.0),
             limits=httpx.Limits(max_connections=max(eff * 2, 64), max_keepalive_connections=max(eff, 32), keepalive_expiry=120.0),
         )
@@ -388,6 +384,8 @@ class OpenRouterClient:
             rcfg = self._reasoning_cfg(spec, reasoning_override, model_id)
             if rcfg is not None:
                 payload["reasoning"] = rcfg
+            if self._provider_cfg is not None:
+                payload["provider"] = self._provider_cfg
 
             t0 = time.perf_counter()
             try:

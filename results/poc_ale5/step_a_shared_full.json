@@ -1,0 +1,180 @@
+{
+  "experiment": "step_a_shared_full_ab_check",
+  "actual_openrouter_usd": 33.75,
+  "remaining_openrouter_usd": 875.27,
+  "completed_runs": 7,
+  "checkpoint_evaluated_runs": 3,
+  "mean_shared_full_elo": 2367.5,
+  "mean_c2_nocomm_elo": 2446.98,
+  "mean_compact_elo": 2309,
+  "mean_delta_vs_c2": -79.48,
+  "mean_delta_vs_compact": 58.5,
+  "gate_outcome": "STOP_AND_PIVOT",
+  "per_task": {
+    "ahc002": {
+      "DKG": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 2733,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          2733,
+          2733,
+          2733
+        ],
+        "note_rate_pct": 87.5,
+        "xfam_ref_pct": 60.0
+      },
+      "DKG_REP1": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 2613,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          2613,
+          2613,
+          2613
+        ],
+        "note_rate_pct": 79.2,
+        "xfam_ref_pct": 28.9
+      },
+      "shared_full_mean": 2673,
+      "c2_t0_hetero_27t": 2561.44,
+      "compact_mean": 2826,
+      "hist_full_dkg": 2733,
+      "delta_vs_c2": 111.56,
+      "delta_vs_compact": -153
+    },
+    "ahc006": {
+      "DKG": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 2783,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          2783,
+          2783,
+          2783
+        ],
+        "note_rate_pct": 81.2,
+        "xfam_ref_pct": 48.9
+      },
+      "DKG_REP1": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 2996,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          2996,
+          2996,
+          2996
+        ],
+        "note_rate_pct": 72.9,
+        "xfam_ref_pct": 40.0
+      },
+      "shared_full_mean": 2889.5,
+      "c2_t0_hetero_27t": 3140.44,
+      "compact_mean": 3045,
+      "hist_full_dkg": 3486,
+      "delta_vs_c2": -250.94,
+      "delta_vs_compact": -155.5
+    },
+    "ahc009": {
+      "DKG": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 3482,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          3482,
+          3482,
+          3482
+        ],
+        "note_rate_pct": 89.6,
+        "xfam_ref_pct": 37.8
+      },
+      "DKG_REP1": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 3482,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          3482,
+          3482,
+          3482
+        ],
+        "note_rate_pct": 85.4,
+        "xfam_ref_pct": 42.2
+      },
+      "shared_full_mean": 3482,
+      "c2_t0_hetero_27t": 3431.22,
+      "compact_mean": 3175,
+      "hist_full_dkg": 3482,
+      "delta_vs_c2": 50.78,
+      "delta_vs_compact": 307
+    },
+    "ahc010": {
+      "DKG": {
+        "status": "checkpoint_eval",
+        "rounds_completed": 10,
+        "elo": -110,
+        "ac": 31,
+        "n_cases": 100,
+        "note_rate_pct": 93.3,
+        "xfam_ref_pct": 51.9
+      },
+      "DKG_REP1": {
+        "status": "complete",
+        "rounds_completed": 16,
+        "elo": 252,
+        "ac": 100,
+        "n_cases": 100,
+        "per_agent": [
+          252,
+          252,
+          252
+        ],
+        "note_rate_pct": 85.4,
+        "xfam_ref_pct": 31.1
+      },
+      "shared_full_mean": 71,
+      "c2_t0_hetero_27t": 695.37,
+      "compact_mean": 49,
+      "hist_full_dkg": 1211,
+      "delta_vs_c2": -624.37,
+      "delta_vs_compact": 22
+    },
+    "ahc004": {
+      "DKG": {
+        "status": "checkpoint_eval",
+        "rounds_completed": 7,
+        "elo": 2831,
+        "ac": 100,
+        "n_cases": 100,
+        "note_rate_pct": 76.2,
+        "xfam_ref_pct": 33.3
+      },
+      "DKG_REP1": {
+        "status": "checkpoint_eval",
+        "rounds_completed": 13,
+        "elo": 2613,
+        "ac": 100,
+        "n_cases": 100,
+        "note_rate_pct": 89.7,
+        "xfam_ref_pct": 50.0
+      },
+      "shared_full_mean": 2722,
+      "c2_t0_hetero_27t": 2406.44,
+      "compact_mean": 2450,
+      "hist_full_dkg": 2873,
+      "delta_vs_c2": 315.56,
+      "delta_vs_compact": 272
+    }
+  }
+}

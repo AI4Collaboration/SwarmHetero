@@ -2,6 +2,10 @@
 
 **Does mixing model families improve a self-organizing LLM swarm, how much comes from cross-family refinement vs. pure selection, and can one family recover that gain via prompts or temperature?**
 
+## Final KG vs KKK experiment
+
+[Results and offline replay](results/kg_vs_kkk/README.md) · In 32 matches across eight AlphaEvolve tasks, mixed teams won three task-level comparisons with sharing enabled. The mean margin fell from +6.62 to −0.18 points when we left out Hermite. Neither decision threshold passed. We are closing this configuration as an exploratory result.
+
 ## Setting
 
 - **Roster (`3 agents × 16 rounds`, 48 calls/room):** DeepSeek-V4.1-Flash (`D`), Kimi-K3.1-Pro (`K`), and GLM-5.3-Flash (`G`) at temperature `0.4`, `reasoning=high`, and uniform `max_tokens=65536`.
